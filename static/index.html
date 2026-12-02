@@ -1,0 +1,799 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Verum Auditores · Lanzador de Pruebas IA | SeviAI</title>
+  <!-- Tipografías oficiales SeviAI: Montserrat para títulos/botones, Inter para cuerpo -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Montserrat:wght@600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --blanco: #FFFFFF;
+      --fondo-sec: #F5F5F5;
+      --marfil: #FAF7F2;
+      --negro: #000000;
+      --negro-suave: #333333;
+      --gris-oscuro: #666666;
+      --borde: #E5E7EB;
+      --rojo-seviai: #DA1F26;
+      --rojo-hover: #B81820;
+      --verde-ok: #166534;
+      --verde-bg: #ECFDF5;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: var(--fondo-sec);
+      color: var(--negro-suave);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    h1, h2, h3, h4, button, .font-title {
+      font-family: 'Montserrat', sans-serif;
+    }
+
+    /* Cabecera corporativa limpia */
+    header {
+      background-color: var(--blanco);
+      border-bottom: 2px solid var(--rojo-seviai);
+      padding: 18px 32px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .brand-mark {
+      width: 40px;
+      height: 40px;
+      border-radius: 8px;
+      background-color: var(--negro);
+      color: var(--blanco);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: 'Montserrat', sans-serif;
+      font-weight: 800;
+      font-size: 16px;
+      letter-spacing: -0.5px;
+    }
+
+    .brand-mark span {
+      color: var(--rojo-seviai);
+    }
+
+    .brand-text h1 {
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--negro);
+      letter-spacing: -0.3px;
+    }
+
+    .brand-text p {
+      font-size: 12px;
+      color: var(--gris-oscuro);
+      margin-top: 2px;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background-color: var(--marfil);
+      border: 1px solid var(--borde);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--negro-suave);
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background-color: #16A34A;
+    }
+
+    main {
+      flex: 1;
+      max-width: 960px;
+      width: 100%;
+      margin: 32px auto;
+      padding: 0 20px 48px;
+    }
+
+    .card {
+      background-color: var(--blanco);
+      border: 1px solid var(--borde);
+      border-radius: 12px;
+      padding: 28px;
+      margin-bottom: 20px;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+    }
+
+    .step-header {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .step-num {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      background-color: var(--negro);
+      color: var(--blanco);
+      font-family: 'Montserrat', sans-serif;
+      font-size: 13px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .step-header h2 {
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--negro);
+    }
+
+    .step-desc {
+      font-size: 13.5px;
+      color: var(--gris-oscuro);
+      margin-bottom: 16px;
+      line-height: 1.5;
+    }
+
+    label {
+      display: block;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--negro-suave);
+      margin-bottom: 6px;
+    }
+
+    input[type="text"], input[type="password"], input[type="email"], select {
+      width: 100%;
+      padding: 11px 14px;
+      border: 1px solid #D1D5DB;
+      border-radius: 8px;
+      font-family: 'Inter', sans-serif;
+      font-size: 14px;
+      color: var(--negro);
+      background-color: var(--blanco);
+      transition: border-color 0.15s;
+    }
+
+    input:focus, select:focus {
+      outline: none;
+      border-color: var(--negro);
+    }
+
+    .btn-primary {
+      background-color: var(--rojo-seviai);
+      color: var(--blanco);
+      border: none;
+      border-radius: 8px;
+      padding: 13px 24px;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: background-color 0.15s, transform 0.1s;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background-color: var(--rojo-hover);
+    }
+
+    .btn-primary:disabled {
+      background-color: #9CA3AF;
+      cursor: not-allowed;
+    }
+
+    .btn-secondary {
+      background-color: var(--blanco);
+      color: var(--negro-suave);
+      border: 1px solid #D1D5DB;
+      border-radius: 8px;
+      padding: 9px 16px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .btn-secondary:hover {
+      background-color: var(--fondo-sec);
+    }
+
+    .client-list {
+      max-height: 220px;
+      overflow-y: auto;
+      border: 1px solid var(--borde);
+      border-radius: 8px;
+      margin-top: 10px;
+      background-color: var(--blanco);
+    }
+
+    .client-item {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--fondo-sec);
+      cursor: pointer;
+      font-size: 13.5px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .client-item:last-child { border-bottom: none; }
+    .client-item:hover { background-color: var(--marfil); }
+    .client-item.selected {
+      background-color: #FEF2F2;
+      color: var(--negro);
+      font-weight: 600;
+      border-left: 3px solid var(--rojo-seviai);
+    }
+
+    .breadcrumb {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      background-color: var(--marfil);
+      border: 1px solid var(--borde);
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 13px;
+      margin-bottom: 14px;
+    }
+
+    .crumb-link {
+      color: var(--negro);
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: underline;
+    }
+
+    .folder-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .folder-chip {
+      border: 1px solid var(--borde);
+      border-radius: 8px;
+      padding: 10px 12px;
+      background-color: var(--blanco);
+      cursor: pointer;
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      transition: border-color 0.15s, background-color 0.15s;
+    }
+
+    .folder-chip:hover {
+      border-color: var(--negro);
+      background-color: var(--marfil);
+    }
+
+    .folder-chip.highlight {
+      border-color: var(--rojo-seviai);
+      background-color: #FEF2F2;
+      font-weight: 600;
+    }
+
+    .file-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      border: 1px solid var(--borde);
+      border-radius: 8px;
+      margin-bottom: 8px;
+      font-size: 13.5px;
+      background-color: var(--blanco);
+    }
+
+    .file-row input[type="checkbox"] {
+      width: 17px;
+      height: 17px;
+      accent-color: var(--rojo-seviai);
+      cursor: pointer;
+    }
+
+    .task-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+
+    .task-card {
+      border: 2px solid var(--borde);
+      border-radius: 10px;
+      padding: 16px;
+      cursor: pointer;
+      transition: all 0.15s;
+      background-color: var(--blanco);
+    }
+
+    .task-card:hover { border-color: #9CA3AF; }
+    .task-card.active {
+      border-color: var(--rojo-seviai);
+      background-color: #FFFDFD;
+    }
+
+    .task-card h3 {
+      font-size: 14.5px;
+      color: var(--negro);
+      margin-bottom: 6px;
+    }
+
+    .task-card p {
+      font-size: 12.5px;
+      color: var(--gris-oscuro);
+      line-height: 1.45;
+    }
+
+    .alert-box {
+      padding: 14px 16px;
+      border-radius: 8px;
+      font-size: 13.5px;
+      line-height: 1.5;
+      margin-top: 14px;
+    }
+
+    .alert-info { background-color: var(--marfil); border: 1px solid var(--borde); color: var(--negro-suave); }
+    .alert-error { background-color: #FEF2F2; border: 1px solid #FECACA; color: #991B1B; }
+    .alert-success { background-color: var(--verde-bg); border: 1px solid #A7F3D0; color: var(--verde-ok); }
+
+    .hidden { display: none !important; }
+
+    .spinner {
+      width: 16px;
+      height: 16px;
+      border: 2.5px solid rgba(255,255,255,0.4);
+      border-top-color: #FFFFFF;
+      border-radius: 50%;
+      animation: spin 0.7s linear infinite;
+    }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .login-box {
+      max-width: 420px;
+      margin: 60px auto;
+      text-align: left;
+    }
+
+    footer {
+      text-align: center;
+      padding: 18px;
+      font-size: 12px;
+      color: var(--gris-oscuro);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-mark">S<span>AI</span></div>
+      <div class="brand-text">
+        <h1>Lanzador de Pruebas de Auditoría · Verum Auditores</h1>
+        <p>Infraestructura conectada a SharePoint · Desarrollado por SeviAI</p>
+      </div>
+    </div>
+    <div class="status-pill">
+      <span class="status-dot"></span>
+      <span>SharePoint Verum Conectado</span>
+    </div>
+  </header>
+
+  <main>
+    <!-- PANTALLA DE ACCESO CON PIN CORPORATIVO -->
+    <section id="login-section" class="card login-box">
+      <div class="step-header">
+        <div class="step-num">🔒</div>
+        <h2>Acceso Equipo Verum Auditores</h2>
+      </div>
+      <p class="step-desc">
+        Introduce la clave de acceso corporativa para conectar con las carpetas de clientes en SharePoint y ejecutar pruebas automáticas.
+      </p>
+      <label for="pin-input">Clave de acceso</label>
+      <input type="password" id="pin-input" placeholder="Introduce tu clave..." onkeydown="if(event.key==='Enter') verificarPin()" />
+      <div style="margin-top: 16px;">
+        <button class="btn-primary" style="width: 100%;" onclick="verificarPin()" id="btn-login">
+          Entrar al Lanzador
+        </button>
+      </div>
+      <div id="login-error" class="alert-box alert-error hidden"></div>
+    </section>
+
+    <!-- APLICACIÓN PRINCIPAL DEL LANZADOR -->
+    <div id="app-section" class="hidden">
+      <!-- PASO 1: SELECCIONAR CLIENTE -->
+      <section class="card">
+        <div class="step-header">
+          <div class="step-num">1</div>
+          <h2>Selecciona el Cliente en SharePoint</h2>
+        </div>
+        <p class="step-desc">
+          El listado se lee en tiempo real desde vuestra biblioteca <strong>VERUM AUDITORES SHAREPOINT &gt; CLIENTES</strong>. No tenéis que mover ni renombrar vuestras carpetas actuales.
+        </p>
+        <div style="display:flex; gap:10px; align-items:center;">
+          <input type="text" id="client-search" placeholder="Escribe para buscar cliente (ej. CLIENTE PRUEBA, ABANCE, ADYMAR...)" oninput="filtrarClientes()" />
+          <button class="btn-secondary" onclick="cargarClientes()">Actualizar</button>
+        </div>
+        <div id="client-list" class="client-list">
+          <div class="client-item" style="color:#666;">Cargando carpetas de clientes desde SharePoint...</div>
+        </div>
+      </section>
+
+      <!-- PASO 2: ELEGIR CARPETA DEL EJERCICIO Y ARCHIVOS DE DIARIOS -->
+      <section id="step-2" class="card hidden">
+        <div class="step-header">
+          <div class="step-num">2</div>
+          <h2>Verifica las carpetas y los Libros Diarios del cliente</h2>
+        </div>
+        <p class="step-desc">
+          Si este cliente tiene una subcarpeta de ejercicio (por ejemplo, <code>Audit 2026</code>), haz clic en ella para entrar. Después selecciona la carpeta donde están los diarios (normalmente <code>Diarios</code>) y marca los archivos Excel a procesar.
+        </p>
+
+        <div id="breadcrumb" class="breadcrumb"></div>
+
+        <label>Subcarpetas encontradas en esta ubicación:</label>
+        <div id="folder-grid" class="folder-grid"></div>
+
+        <div id="files-container" class="hidden" style="margin-top: 16px;">
+          <label>Archivos Excel detectados en esta carpeta (marca los diarios a cruzar):</label>
+          <div id="file-list"></div>
+        </div>
+
+        <div id="dest-info" class="alert-box alert-info hidden"></div>
+      </section>
+
+      <!-- PASO 3: SELECCIONAR PRUEBA Y EJECUTAR -->
+      <section id="step-3" class="card hidden">
+        <div class="step-header">
+          <div class="step-num">3</div>
+          <h2>Elige la prueba a ejecutar y lanza el análisis</h2>
+        </div>
+
+        <div class="task-grid">
+          <div class="task-card active" id="card-ra" onclick="seleccionarTarea('revision_analitica')">
+            <h3>Tarea 4 · Revisión Analítica Diarios (N y N-1)</h3>
+            <p>
+              Requiere <strong>2 archivos Excel</strong> (diario N y diario N-1, en cualquier orden). Ejecuta las 41 pruebas (<code>RA-01</code> a <code>RA-41</code>), incluye el desglose mensual de 4 epígrafes (<code>RA-10</code>), Seguridad Social sobre Sueldos (<code>RA-39</code>) y redacta las conclusiones razonadas con su epígrafe de Balance/PyG.
+            </p>
+          </div>
+          <div class="task-card" id="card-inm" onclick="seleccionarTarea('movimiento_inmovilizado')">
+            <h3>Tarea 5 · Movimiento Inmovilizado Material e Intangible</h3>
+            <p>
+              Requiere <strong>1 archivo Excel</strong> (diario del ejercicio N). Cumplimenta automáticamente vuestras dos plantillas oficiales de Verum (Intangible y Material) conservando fórmulas, concilia con el grupo 68 y responde el cuestionario de auditoría.
+            </p>
+          </div>
+        </div>
+
+        <div style="display:grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 18px;">
+          <div>
+            <label for="dest-folder-select">Carpeta de SharePoint donde se guardará el resultado:</label>
+            <select id="dest-folder-select"></select>
+          </div>
+          <div>
+            <label for="auditor-email">Tu correo (opcional, para avisarte al terminar):</label>
+            <input type="email" id="auditor-email" placeholder="nombre@verumauditores.com" />
+          </div>
+        </div>
+
+        <button class="btn-primary" id="btn-run" onclick="ejecutarPrueba()">
+          Ejecutar prueba y guardar en SharePoint
+        </button>
+
+        <div id="run-status" class="alert-box alert-info hidden"></div>
+        <div id="run-result" class="alert-box alert-success hidden"></div>
+        <div id="run-error" class="alert-box alert-error hidden"></div>
+      </section>
+    </div>
+  </main>
+
+  <footer>
+    La IA no piensa por nosotros, sino con nosotros · Herramienta de apoyo técnico desarrollada por SeviAI para Verum Auditores S.L.
+  </footer>
+
+  <script>
+    let PIN_ACTUAL = sessionStorage.getItem('verum_pin') || '';
+    let TODOS_CLIENTES = [];
+    let CLIENTE_ACTUAL = null; // { name, id }
+    let RUTA_NAVEGACION = [];  // pila de { name, id }
+    let CARPETAS_NIVEL_AREA = []; // subcarpetas de áreas del cliente/año para elegir destino
+    let ARCHIVOS_ACTUALES = [];
+    let TAREA_ACTUAL = 'revision_analitica';
+
+    // Si ya tenía el PIN validado en esta pestaña, entramos directo
+    if (PIN_ACTUAL) {
+      document.getElementById('login-section').classList.add('hidden');
+      document.getElementById('app-section').classList.remove('hidden');
+      cargarClientes();
+    }
+
+    async function verificarPin() {
+      const pin = document.getElementById('pin-input').value.trim();
+      const errBox = document.getElementById('login-error');
+      errBox.classList.add('hidden');
+      if (!pin) return;
+
+      const btn = document.getElementById('btn-login');
+      btn.disabled = true;
+      btn.textContent = 'Verificando...';
+
+      try {
+        const res = await fetch('/api/auth/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin })
+        });
+        if (!res.ok) throw new Error('Clave de acceso incorrecta.');
+        PIN_ACTUAL = pin;
+        sessionStorage.setItem('verum_pin', pin);
+        document.getElementById('login-section').classList.add('hidden');
+        document.getElementById('app-section').classList.remove('hidden');
+        await cargarClientes();
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Entrar al Lanzador';
+      }
+    }
+
+    async function cargarClientes() {
+      const listEl = document.getElementById('client-list');
+      listEl.innerHTML = '<div class="client-item" style="color:#666;">Consultando SharePoint de Verum...</div>';
+      try {
+        const res = await fetch('/api/lanzador/clientes', {
+          headers: { 'X-Lanzador-Pin': PIN_ACTUAL }
+        });
+        if (!res.ok) throw new Error('No se pudo cargar la lista de clientes.');
+        const data = await res.json();
+        TODOS_CLIENTES = (data.carpetas || []).sort((a, b) => a.name.localeCompare(b.name));
+        filtrarClientes();
+      } catch (err) {
+        listEl.innerHTML = `<div class="client-item" style="color:#991B1B;">Error: ${err.message}</div>`;
+      }
+    }
+
+    function filtrarClientes() {
+      const q = document.getElementById('client-search').value.trim().toLowerCase();
+      const listEl = document.getElementById('client-list');
+      const filtrados = TODOS_CLIENTES.filter(c => c.name.toLowerCase().includes(q));
+      if (!filtrados.length) {
+        listEl.innerHTML = '<div class="client-item" style="color:#666;">No se encontraron clientes con ese nombre.</div>';
+        return;
+      }
+      listEl.innerHTML = filtrados.map(c => `
+        <div class="client-item ${CLIENTE_ACTUAL && CLIENTE_ACTUAL.id === c.id ? 'selected' : ''}"
+             onclick="seleccionarCliente('${c.id}', '${c.name.replace(/'/g, "\\'")}')">
+          <span>📁 ${c.name}</span>
+          <span style="font-size:12px; color:#666;">Seleccionar →</span>
+        </div>
+      `).join('');
+    }
+
+    async function seleccionarCliente(id, name) {
+      CLIENTE_ACTUAL = { id, name };
+      RUTA_NAVEGACION = [{ id, name }];
+      CARPETAS_NIVEL_AREA = [];
+      filtrarClientes();
+      document.getElementById('step-2').classList.remove('hidden');
+      document.getElementById('step-3').classList.remove('hidden');
+      limpiarMensajesEjecucion();
+      await explorarCarpeta(id, true);
+    }
+
+    async function explorarCarpeta(folderId, esNivelArea = false) {
+      const grid = document.getElementById('folder-grid');
+      const filesCont = document.getElementById('files-container');
+      const fileList = document.getElementById('file-list');
+      grid.innerHTML = '<div style="font-size:13px; color:#666;">Leyendo contenido en SharePoint...</div>';
+      filesCont.classList.add('hidden');
+      renderBreadcrumb();
+
+      try {
+        const res = await fetch('/api/lanzador/explorar', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Lanzador-Pin': PIN_ACTUAL
+          },
+          body: JSON.stringify({ folder_id: folderId })
+        });
+        if (!res.ok) throw new Error('Error leyendo esta carpeta de SharePoint.');
+        const data = await res.json();
+        const carpetas = data.carpetas || [];
+        const archivos = (data.archivos || []).filter(a => a.name.toLowerCase().endsWith('.xlsx'));
+        ARCHIVOS_ACTUALES = archivos;
+
+        // Guardamos las carpetas de áreas si estamos en el nivel del cliente o en una carpeta tipo "Audit 2026"
+        const actual = RUTA_NAVEGACION[RUTA_NAVEGACION.length - 1];
+        if (esNivelArea || actual.name.toLowerCase().includes('audit') || carpetas.some(c => c.name.toLowerCase().includes('revisi') || c.name.toLowerCase().includes('diario'))) {
+          CARPETAS_NIVEL_AREA = [
+            ...carpetas,
+            { id: actual.id, name: `${actual.name} (carpeta actual)` }
+          ];
+          actualizarSelectorDestino();
+        }
+
+        if (!carpetas.length) {
+          grid.innerHTML = '<div style="font-size:13px; color:#666;">No hay más subcarpetas dentro de esta ubicación.</div>';
+        } else {
+          grid.innerHTML = carpetas.map(c => {
+            const esDiario = c.name.toLowerCase().includes('diario') || c.name.toLowerCase().includes('audit');
+            return `
+              <div class="folder-chip ${esDiario ? 'highlight' : ''}" onclick="entrarSubcarpeta('${c.id}', '${c.name.replace(/'/g, "\\'")}')">
+                <span>📁</span>
+                <span>${c.name}</span>
+              </div>
+            `;
+          }).join('');
+        }
+
+        if (archivos.length > 0) {
+          filesCont.classList.remove('hidden');
+          // Preseleccionamos automáticamente hasta los 2 primeros Excel si estamos en Revisión Analítica
+          fileList.innerHTML = archivos.map((a, idx) => `
+            <label class="file-row">
+              <input type="checkbox" name="diario-file" value="${a.id}" data-name="${a.name}"
+                     ${idx < (TAREA_ACTUAL === 'revision_analitica' ? 2 : 1) ? 'checked' : ''} />
+              <span>📊 <strong>${a.name}</strong></span>
+            </label>
+          `).join('');
+        } else {
+          filesCont.classList.remove('hidden');
+          fileList.innerHTML = '<div class="alert-box alert-info" style="margin-top:0;">Aún no hay archivos <code>.xlsx</code> en esta carpeta. Haz clic en la subcarpeta <strong>Diarios</strong> (o <strong>Audit 2026</strong>) para seleccionarlos.</div>';
+        }
+      } catch (err) {
+        grid.innerHTML = `<div class="alert-box alert-error">${err.message}</div>`;
+      }
+    }
+
+    async function entrarSubcarpeta(id, name) {
+      RUTA_NAVEGACION.push({ id, name });
+      await explorarCarpeta(id, false);
+    }
+
+    async function irAMiga(idx) {
+      RUTA_NAVEGACION = RUTA_NAVEGACION.slice(0, idx + 1);
+      await explorarCarpeta(RUTA_NAVEGACION[idx].id, idx === 0);
+    }
+
+    function renderBreadcrumb() {
+      const el = document.getElementById('breadcrumb');
+      el.innerHTML = '<span>📍 Ruta: CLIENTES</span>' + RUTA_NAVEGACION.map((item, idx) => `
+        <span>&gt;</span>
+        <span class="crumb-link" onclick="irAMiga(${idx})">${item.name}</span>
+      `).join('');
+    }
+
+    function seleccionarTarea(tarea) {
+      TAREA_ACTUAL = tarea;
+      document.getElementById('card-ra').classList.toggle('active', tarea === 'revision_analitica');
+      document.getElementById('card-inm').classList.toggle('active', tarea === 'movimiento_inmovilizado');
+      actualizarSelectorDestino();
+    }
+
+    function actualizarSelectorDestino() {
+      const sel = document.getElementById('dest-folder-select');
+      if (!CARPETAS_NIVEL_AREA.length) return;
+      sel.innerHTML = CARPETAS_NIVEL_AREA.map(c => `<option value="${c.id}" data-name="${c.name}">${c.name}</option>`).join('');
+
+      // Preselección inteligente según la tarea elegida
+      const claveBuscada = TAREA_ACTUAL === 'revision_analitica' ? 'anal' : 'inmovil';
+      const encontrada = CARPETAS_NIVEL_AREA.find(c => c.name.toLowerCase().includes(claveBuscada));
+      if (encontrada) {
+        sel.value = encontrada.id;
+      }
+    }
+
+    function limpiarMensajesEjecucion() {
+      document.getElementById('run-status').classList.add('hidden');
+      document.getElementById('run-result').classList.add('hidden');
+      document.getElementById('run-error').classList.add('hidden');
+    }
+
+    async function ejecutarPrueba() {
+      limpiarMensajesEjecucion();
+      const checks = Array.from(document.querySelectorAll('input[name="diario-file"]:checked'));
+      const errEl = document.getElementById('run-error');
+      const statusEl = document.getElementById('run-status');
+      const resultEl = document.getElementById('run-result');
+
+      if (TAREA_ACTUAL === 'revision_analitica' && checks.length !== 2) {
+        errEl.textContent = 'Para la Revisión Analítica debes marcar exactamente 2 archivos Excel (Diario N y Diario N-1).';
+        errEl.classList.remove('hidden');
+        return;
+      }
+      if (TAREA_ACTUAL === 'movimiento_inmovilizado' && checks.length !== 1) {
+        errEl.textContent = 'Para Movimiento de Inmovilizado debes marcar exactamente 1 archivo Excel (Diario del ejercicio N).';
+        errEl.classList.remove('hidden');
+        return;
+      }
+
+      const selDest = document.getElementById('dest-folder-select');
+      const carpetaDestinoId = selDest.value;
+      const carpetaDestinoNombre = selDest.options[selDest.selectedIndex]?.text || 'Carpeta seleccionada';
+      const emailAviso = document.getElementById('auditor-email').value.trim();
+
+      const btn = document.getElementById('btn-run');
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner"></span> Procesando en SharePoint y generando Excel...';
+      statusEl.innerHTML = '⏳ <strong>Proceso en curso:</strong> descargando diarios desde SharePoint, ejecutando los cálculos deterministas, redactando conclusiones razonadas y guardando el papel de trabajo en vuestra carpeta. Esto suele tardar entre 30 y 90 segundos...';
+      statusEl.classList.remove('hidden');
+
+      try {
+        const payload = {
+          cliente: CLIENTE_ACTUAL.name,
+          tarea: TAREA_ACTUAL,
+          carpeta_destino_id: carpetaDestinoId,
+          carpeta_destino_nombre: carpetaDestinoNombre,
+          email_aviso: emailAviso,
+          archivos: checks.map(c => ({ id: c.value, name: c.dataset.name }))
+        };
+
+        const res = await fetch('/api/lanzador/ejecutar', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Lanzador-Pin': PIN_ACTUAL
+          },
+          body: JSON.stringify(payload)
+        });
+
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Error durante la ejecución.');
+
+        statusEl.classList.add('hidden');
+        const linkHtml = data.webUrl
+          ? `<div style="margin-top:10px;"><a href="${data.webUrl}" target="_blank" style="color:#166534; font-weight:700; text-decoration:underline;">Abrir archivo directamente en SharePoint →</a></div>`
+          : '';
+        resultEl.innerHTML = `
+          ✅ <strong>¡Papel de trabajo generado y guardado en SharePoint!</strong><br/>
+          Archivo creado: <strong>${data.archivo_creado || 'Informe generado'}</strong><br/>
+          Carpeta destino: <strong>${CLIENTE_ACTUAL.name} &gt; ${carpetaDestinoNombre}</strong>
+          ${linkHtml}
+        `;
+        resultEl.classList.remove('hidden');
+      } catch (err) {
+        statusEl.classList.add('hidden');
+        errEl.textContent = 'No se pudo completar la ejecución: ' + err.message;
+        errEl.classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Ejecutar prueba y guardar en SharePoint';
+      }
+    }
+  </script>
+</body>
+</html>

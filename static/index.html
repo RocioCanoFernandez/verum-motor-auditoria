@@ -14,7 +14,7 @@
       --fondo-sec: #F5F5F5;
       --marfil: #FAF7F2;
       --negro: #000000;
-      --negro-suave: #333333;
+      --negro-suave: #1F2937;
       --gris-oscuro: #666666;
       --borde: #E5E7EB;
       --rojo-seviai: #DA1F26;
@@ -38,45 +38,98 @@
       font-family: 'Montserrat', sans-serif;
     }
 
-    /* Cabecera corporativa limpia */
+    /* =====================================================================
+       PANTALLA DE ACCESO (ESTÉTICA IDÉNTICA A HUB VERUM / PORTAL REQUISITOS)
+       ===================================================================== */
+    .login-wrapper {
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background-image: linear-gradient(rgba(15, 23, 42, 0.48), rgba(15, 23, 42, 0.56)), url('/static/bg.jpg');
+      background-size: cover;
+      background-position: center;
+    }
+
+    .login-card {
+      background-color: var(--blanco);
+      width: 100%;
+      max-width: 440px;
+      border-radius: 14px;
+      padding: 36px 34px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.30);
+    }
+
+    .login-logos {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 26px;
+    }
+
+    .login-logos .logo-verum {
+      height: 44px;
+      border-radius: 6px;
+      object-fit: contain;
+    }
+
+    .login-logos .logo-seviai {
+      height: 36px;
+      object-fit: contain;
+    }
+
+    .login-card h1 {
+      font-size: 22px;
+      font-weight: 700;
+      color: var(--negro-suave);
+      margin-bottom: 6px;
+    }
+
+    .login-card .subtitle {
+      font-size: 13.5px;
+      color: var(--gris-oscuro);
+      margin-bottom: 24px;
+      line-height: 1.45;
+    }
+
+    /* =====================================================================
+       INTERIOR DE LA APLICACIÓN (CABECERA + ÁREA DE TRABAJO LIMPIA)
+       ===================================================================== */
     header {
       background-color: var(--blanco);
       border-bottom: 2px solid var(--rojo-seviai);
-      padding: 18px 32px;
+      padding: 14px 32px;
       display: flex;
       align-items: center;
       justify-content: space-between;
       flex-wrap: wrap;
       gap: 16px;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
     }
 
     .brand {
       display: flex;
       align-items: center;
-      gap: 14px;
+      gap: 16px;
     }
 
-    .brand-mark {
-      width: 40px;
-      height: 40px;
-      border-radius: 8px;
-      background-color: var(--negro);
-      color: var(--blanco);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-family: 'Montserrat', sans-serif;
-      font-weight: 800;
-      font-size: 16px;
-      letter-spacing: -0.5px;
+    .header-logo-verum {
+      height: 38px;
+      border-radius: 5px;
+      object-fit: contain;
     }
 
-    .brand-mark span {
-      color: var(--rojo-seviai);
+    .brand-divider {
+      width: 1px;
+      height: 28px;
+      background-color: var(--borde);
     }
 
     .brand-text h1 {
-      font-size: 18px;
+      font-size: 17px;
       font-weight: 700;
       color: var(--negro);
       letter-spacing: -0.3px;
@@ -86,6 +139,17 @@
       font-size: 12px;
       color: var(--gris-oscuro);
       margin-top: 2px;
+    }
+
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+
+    .header-logo-seviai {
+      height: 30px;
+      object-fit: contain;
     }
 
     .status-pill {
@@ -110,9 +174,9 @@
 
     main {
       flex: 1;
-      max-width: 960px;
+      max-width: 980px;
       width: 100%;
-      margin: 32px auto;
+      margin: 28px auto;
       padding: 0 20px 48px;
     }
 
@@ -120,7 +184,7 @@
       background-color: var(--blanco);
       border: 1px solid var(--borde);
       border-radius: 12px;
-      padding: 28px;
+      padding: 26px 28px;
       margin-bottom: 20px;
       box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
     }
@@ -129,7 +193,7 @@
       display: flex;
       align-items: center;
       gap: 12px;
-      margin-bottom: 18px;
+      margin-bottom: 16px;
     }
 
     .step-num {
@@ -194,21 +258,15 @@
       font-size: 14px;
       font-weight: 700;
       cursor: pointer;
-      transition: background-color 0.15s, transform 0.1s;
+      transition: background-color 0.15s;
       display: inline-flex;
       align-items: center;
       justify-content: center;
       gap: 8px;
     }
 
-    .btn-primary:hover:not(:disabled) {
-      background-color: var(--rojo-hover);
-    }
-
-    .btn-primary:disabled {
-      background-color: #9CA3AF;
-      cursor: not-allowed;
-    }
+    .btn-primary:hover:not(:disabled) { background-color: var(--rojo-hover); }
+    .btn-primary:disabled { background-color: #9CA3AF; cursor: not-allowed; }
 
     .btn-secondary {
       background-color: var(--blanco);
@@ -221,9 +279,7 @@
       cursor: pointer;
     }
 
-    .btn-secondary:hover {
-      background-color: var(--fondo-sec);
-    }
+    .btn-secondary:hover { background-color: var(--fondo-sec); }
 
     .client-list {
       max-height: 220px;
@@ -382,12 +438,6 @@
 
     @keyframes spin { to { transform: rotate(360deg); } }
 
-    .login-box {
-      max-width: 420px;
-      margin: 60px auto;
-      text-align: left;
-    }
-
     footer {
       text-align: center;
       padding: 18px;
@@ -397,42 +447,61 @@
   </style>
 </head>
 <body>
-  <header>
-    <div class="brand">
-      <div class="brand-mark">S<span>AI</span></div>
-      <div class="brand-text">
-        <h1>Lanzador de Pruebas de Auditoría · Verum Auditores</h1>
-        <p>Infraestructura conectada a SharePoint · Desarrollado por SeviAI</p>
+  <!-- PANTALLA DE ACCESO CON ESTÉTICA CORPORATIVA HUB VERUM -->
+  <div id="login-section" class="login-wrapper">
+    <div class="login-card">
+      <div class="login-logos">
+        <img src="/static/logo-verum.png" alt="Verum Auditores" class="logo-verum" />
+        <img src="/static/logo-seviai.png" alt="SeviAI" class="logo-seviai" />
       </div>
-    </div>
-    <div class="status-pill">
-      <span class="status-dot"></span>
-      <span>SharePoint Verum Conectado</span>
-    </div>
-  </header>
+      <h1>Lanzador de Pruebas IA</h1>
+      <p class="subtitle">Identifíquese para acceder al área de ejecución conectada a SharePoint.</p>
 
-  <main>
-    <!-- PANTALLA DE ACCESO CON PIN CORPORATIVO -->
-    <section id="login-section" class="card login-box">
-      <div class="step-header">
-        <div class="step-num">🔒</div>
-        <h2>Acceso Equipo Verum Auditores</h2>
+      <div style="margin-bottom: 14px;">
+        <label for="auditor-name-login">Nombre completo</label>
+        <input type="text" id="auditor-name-login" placeholder="Ej. Félix Brey" />
       </div>
-      <p class="step-desc">
-        Introduce la clave de acceso corporativa para conectar con las carpetas de clientes en SharePoint y ejecutar pruebas automáticas.
-      </p>
-      <label for="pin-input">Clave de acceso</label>
-      <input type="password" id="pin-input" placeholder="Introduce tu clave..." onkeydown="if(event.key==='Enter') verificarPin()" />
-      <div style="margin-top: 16px;">
-        <button class="btn-primary" style="width: 100%;" onclick="verificarPin()" id="btn-login">
-          Entrar al Lanzador
-        </button>
+
+      <div style="margin-bottom: 14px;">
+        <label for="auditor-email-login">Correo electrónico</label>
+        <input type="email" id="auditor-email-login" placeholder="email@verumauditores.com" />
       </div>
+
+      <div style="margin-bottom: 20px;">
+        <label for="pin-input">Clave de acceso corporativa</label>
+        <input type="password" id="pin-input" placeholder="Introduce la clave de Verum..." onkeydown="if(event.key==='Enter') verificarPin()" />
+      </div>
+
+      <button class="btn-primary" style="width: 100%;" onclick="verificarPin()" id="btn-login">
+        → Acceder al Lanzador
+      </button>
+
       <div id="login-error" class="alert-box alert-error hidden"></div>
-    </section>
+    </div>
+  </div>
 
-    <!-- APLICACIÓN PRINCIPAL DEL LANZADOR -->
-    <div id="app-section" class="hidden">
+  <!-- ENTORNO INTERNO DEL LANZADOR -->
+  <div id="app-shell" class="hidden" style="display:flex; flex-direction:column; min-height:100vh;">
+    <header>
+      <div class="brand">
+        <img src="/static/logo-verum.png" alt="Verum Auditores" class="header-logo-verum" />
+        <div class="brand-divider"></div>
+        <div class="brand-text">
+          <h1>Lanzador de Pruebas de Auditoría</h1>
+          <p id="user-greeting">Área de ejecución conectada a SharePoint</p>
+        </div>
+      </div>
+      <div class="header-right">
+        <div class="status-pill">
+          <span class="status-dot"></span>
+          <span>SharePoint Verum Conectado</span>
+        </div>
+        <img src="/static/logo-seviai.png" alt="SeviAI" class="header-logo-seviai" />
+        <button class="btn-secondary" style="padding:6px 12px; font-size:12px;" onclick="cerrarSesion()">Salir</button>
+      </div>
+    </header>
+
+    <main>
       <!-- PASO 1: SELECCIONAR CLIENTE -->
       <section class="card">
         <div class="step-header">
@@ -440,7 +509,7 @@
           <h2>Selecciona el Cliente en SharePoint</h2>
         </div>
         <p class="step-desc">
-          El listado se lee en tiempo real desde vuestra biblioteca <strong>VERUM AUDITORES SHAREPOINT &gt; CLIENTES</strong>. No tenéis que mover ni renombrar vuestras carpetas actuales.
+          Listado leído en tiempo real desde <strong>VERUM AUDITORES SHAREPOINT &gt; CLIENTES</strong>. No es necesario mover ni renombrar vuestras carpetas habituales.
         </p>
         <div style="display:flex; gap:10px; align-items:center;">
           <input type="text" id="client-search" placeholder="Escribe para buscar cliente (ej. CLIENTE PRUEBA, ABANCE, ADYMAR...)" oninput="filtrarClientes()" />
@@ -458,7 +527,7 @@
           <h2>Verifica las carpetas y los Libros Diarios del cliente</h2>
         </div>
         <p class="step-desc">
-          Si este cliente tiene una subcarpeta de ejercicio (por ejemplo, <code>Audit 2026</code>), haz clic en ella para entrar. Después selecciona la carpeta donde están los diarios (normalmente <code>Diarios</code>) y marca los archivos Excel a procesar.
+          Si el cliente tiene carpeta de ejercicio (por ejemplo <code>Audit 2026</code>), haz clic en ella para entrar. Después entra en <code>Diarios</code> y marca los archivos Excel a analizar.
         </p>
 
         <div id="breadcrumb" class="breadcrumb"></div>
@@ -470,8 +539,6 @@
           <label>Archivos Excel detectados en esta carpeta (marca los diarios a cruzar):</label>
           <div id="file-list"></div>
         </div>
-
-        <div id="dest-info" class="alert-box alert-info hidden"></div>
       </section>
 
       <!-- PASO 3: SELECCIONAR PRUEBA Y EJECUTAR -->
@@ -485,7 +552,7 @@
           <div class="task-card active" id="card-ra" onclick="seleccionarTarea('revision_analitica')">
             <h3>Tarea 4 · Revisión Analítica Diarios (N y N-1)</h3>
             <p>
-              Requiere <strong>2 archivos Excel</strong> (diario N y diario N-1, en cualquier orden). Ejecuta las 41 pruebas (<code>RA-01</code> a <code>RA-41</code>), incluye el desglose mensual de 4 epígrafes (<code>RA-10</code>), Seguridad Social sobre Sueldos (<code>RA-39</code>) y redacta las conclusiones razonadas con su epígrafe de Balance/PyG.
+              Requiere <strong>2 archivos Excel</strong> (diario N y diario N-1, en cualquier orden). Ejecuta el programa completo (<code>RA-01</code> a <code>RA-41</code>), incluye el desglose mensual de 4 epígrafes (<code>RA-10</code>), Seguridad Social sobre Sueldos (<code>RA-39</code>) y redacta conclusiones razonadas con epígrafe de Balance/PyG.
             </p>
           </div>
           <div class="task-card" id="card-inm" onclick="seleccionarTarea('movimiento_inmovilizado')">
@@ -502,7 +569,7 @@
             <select id="dest-folder-select"></select>
           </div>
           <div>
-            <label for="auditor-email">Tu correo (opcional, para avisarte al terminar):</label>
+            <label for="auditor-email">Correo del auditor responsable:</label>
             <input type="email" id="auditor-email" placeholder="nombre@verumauditores.com" />
           </div>
         </div>
@@ -515,38 +582,63 @@
         <div id="run-result" class="alert-box alert-success hidden"></div>
         <div id="run-error" class="alert-box alert-error hidden"></div>
       </section>
-    </div>
-  </main>
+    </main>
 
-  <footer>
-    La IA no piensa por nosotros, sino con nosotros · Herramienta de apoyo técnico desarrollada por SeviAI para Verum Auditores S.L.
-  </footer>
+    <footer>
+      La IA no piensa por nosotros, sino con nosotros · Área de trabajo conjunta Verum Auditores &amp; SeviAI
+    </footer>
+  </div>
 
   <script>
     let PIN_ACTUAL = sessionStorage.getItem('verum_pin') || '';
+    let AUDITOR_NOMBRE = sessionStorage.getItem('verum_nombre') || '';
+    let AUDITOR_EMAIL = sessionStorage.getItem('verum_email') || '';
     let TODOS_CLIENTES = [];
-    let CLIENTE_ACTUAL = null; // { name, id }
-    let RUTA_NAVEGACION = [];  // pila de { name, id }
-    let CARPETAS_NIVEL_AREA = []; // subcarpetas de áreas del cliente/año para elegir destino
-    let ARCHIVOS_ACTUALES = [];
+    let CLIENTE_ACTUAL = null;
+    let RUTA_NAVEGACION = [];
+    let CARPETAS_NIVEL_AREA = [];
     let TAREA_ACTUAL = 'revision_analitica';
 
-    // Si ya tenía el PIN validado en esta pestaña, entramos directo
-    if (PIN_ACTUAL) {
+    function mostrarEntorno() {
       document.getElementById('login-section').classList.add('hidden');
-      document.getElementById('app-section').classList.remove('hidden');
+      document.getElementById('app-shell').classList.remove('hidden');
+      if (AUDITOR_NOMBRE) {
+        document.getElementById('user-greeting').textContent = `Sesión iniciada: ${AUDITOR_NOMBRE} · Conectado a SharePoint`;
+      }
+      if (AUDITOR_EMAIL) {
+        document.getElementById('auditor-email').value = AUDITOR_EMAIL;
+      }
       cargarClientes();
+    }
+
+    if (PIN_ACTUAL) {
+      mostrarEntorno();
+    }
+
+    function cerrarSesion() {
+      sessionStorage.removeItem('verum_pin');
+      PIN_ACTUAL = '';
+      document.getElementById('app-shell').classList.add('hidden');
+      document.getElementById('login-section').classList.remove('hidden');
+      document.getElementById('pin-input').value = '';
     }
 
     async function verificarPin() {
       const pin = document.getElementById('pin-input').value.trim();
+      const nombre = document.getElementById('auditor-name-login').value.trim();
+      const email = document.getElementById('auditor-email-login').value.trim();
       const errBox = document.getElementById('login-error');
       errBox.classList.add('hidden');
-      if (!pin) return;
+
+      if (!pin) {
+        errBox.textContent = 'Por favor, introduce la clave de acceso corporativa.';
+        errBox.classList.remove('hidden');
+        return;
+      }
 
       const btn = document.getElementById('btn-login');
       btn.disabled = true;
-      btn.textContent = 'Verificando...';
+      btn.textContent = 'Verificando acceso...';
 
       try {
         const res = await fetch('/api/auth/verify', {
@@ -556,16 +648,18 @@
         });
         if (!res.ok) throw new Error('Clave de acceso incorrecta.');
         PIN_ACTUAL = pin;
+        AUDITOR_NOMBRE = nombre;
+        AUDITOR_EMAIL = email;
         sessionStorage.setItem('verum_pin', pin);
-        document.getElementById('login-section').classList.add('hidden');
-        document.getElementById('app-section').classList.remove('hidden');
-        await cargarClientes();
+        sessionStorage.setItem('verum_nombre', nombre);
+        sessionStorage.setItem('verum_email', email);
+        mostrarEntorno();
       } catch (err) {
         errBox.textContent = err.message;
         errBox.classList.remove('hidden');
       } finally {
         btn.disabled = false;
-        btn.textContent = 'Entrar al Lanzador';
+        btn.textContent = '→ Acceder al Lanzador';
       }
     }
 
@@ -634,9 +728,7 @@
         const data = await res.json();
         const carpetas = data.carpetas || [];
         const archivos = (data.archivos || []).filter(a => a.name.toLowerCase().endsWith('.xlsx'));
-        ARCHIVOS_ACTUALES = archivos;
 
-        // Guardamos las carpetas de áreas si estamos en el nivel del cliente o en una carpeta tipo "Audit 2026"
         const actual = RUTA_NAVEGACION[RUTA_NAVEGACION.length - 1];
         if (esNivelArea || actual.name.toLowerCase().includes('audit') || carpetas.some(c => c.name.toLowerCase().includes('revisi') || c.name.toLowerCase().includes('diario'))) {
           CARPETAS_NIVEL_AREA = [
@@ -660,9 +752,8 @@
           }).join('');
         }
 
+        filesCont.classList.remove('hidden');
         if (archivos.length > 0) {
-          filesCont.classList.remove('hidden');
-          // Preseleccionamos automáticamente hasta los 2 primeros Excel si estamos en Revisión Analítica
           fileList.innerHTML = archivos.map((a, idx) => `
             <label class="file-row">
               <input type="checkbox" name="diario-file" value="${a.id}" data-name="${a.name}"
@@ -671,8 +762,7 @@
             </label>
           `).join('');
         } else {
-          filesCont.classList.remove('hidden');
-          fileList.innerHTML = '<div class="alert-box alert-info" style="margin-top:0;">Aún no hay archivos <code>.xlsx</code> en esta carpeta. Haz clic en la subcarpeta <strong>Diarios</strong> (o <strong>Audit 2026</strong>) para seleccionarlos.</div>';
+          fileList.innerHTML = '<div class="alert-box alert-info" style="margin-top:0;">No hay archivos <code>.xlsx</code> en esta carpeta. Haz clic en <strong>Diarios</strong> (o <strong>Audit 2026</strong>) para seleccionarlos.</div>';
         }
       } catch (err) {
         grid.innerHTML = `<div class="alert-box alert-error">${err.message}</div>`;
@@ -708,13 +798,9 @@
       const sel = document.getElementById('dest-folder-select');
       if (!CARPETAS_NIVEL_AREA.length) return;
       sel.innerHTML = CARPETAS_NIVEL_AREA.map(c => `<option value="${c.id}" data-name="${c.name}">${c.name}</option>`).join('');
-
-      // Preselección inteligente según la tarea elegida
       const claveBuscada = TAREA_ACTUAL === 'revision_analitica' ? 'anal' : 'inmovil';
       const encontrada = CARPETAS_NIVEL_AREA.find(c => c.name.toLowerCase().includes(claveBuscada));
-      if (encontrada) {
-        sel.value = encontrada.id;
-      }
+      if (encontrada) sel.value = encontrada.id;
     }
 
     function limpiarMensajesEjecucion() {

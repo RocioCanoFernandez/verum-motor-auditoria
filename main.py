@@ -1,0 +1,281 @@
+# -*- coding: utf-8 -*-
+"""
+================================================================================
+SERVIDOR PRINCIPAL FASTAPI - MOTOR DE AUDITORÍA + LANZADOR VERUM (SEVIAI)
+Cliente: Verum Auditores S.L. | Desarrollado por: SeviAI (Rocío Cano)
+================================================================================
+POR QUÉ ESTA ARQUITECTURA EN UN SOLO CONTENEDOR DOCKER:
+1. Expone el "Lanzador Operativo Verum" en la raíz ('/') para que los auditores
+   puedan seleccionar cualquier cliente de su SharePoint y lanzar las pruebas
+   en 1 clic sin modificar su estructura de carpetas.
+2. Expone los endpoints deterministas + IA ('/api/v1/revision-analitica' y
+   '/api/v1/movimiento-inmovilizado') que tu servidor n8n invoca con los
+   diarios descargados desde SharePoint para obtener el Excel terminado.
+3. Actúa como puente seguro hacia los webhooks de n8n para evitar problemas de
+   CORS en el navegador de los auditores.
+================================================================================
+"""
+
+import os
+import json
+import httpx
+from urllib.parse import quote
+from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Request
+from fastapi.responses import Response, FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from motores.revision_analitica import ejecutar_revision_analitica
+from motores.movimiento_inmovilizado import ejecutar_movimiento_inmovilizado
+
+
+# Variables de entorno configurables en Easypanel
+API_SECRET_KEY = os.getenv("API_SECRET_KEY", "").strip()
+LANZADOR_PIN = os.getenv("LANZADOR_PIN", "VERUM2026").strip()
+N8N_BASE_URL = os.getenv("N8N_BASE_URL", "https://n8n-n8n.npfusf.easypanel.host").rstrip("/")
+
+app = FastAPI(
+    title="SeviAI - Motor de Auditoría Verum Auditores",
+    version="2.0.0",
+    description="Motor determinista + IA para automatización de pruebas de auditoría conectado a SharePoint vía n8n.",
+)
+
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+if os.path.isdir(STATIC_DIR):
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+def _verificar_api_key(x_api_key: str | None):
+    """Protege los endpoints internos llamados desde n8n si API_SECRET_KEY está configurada."""
+    if API_SECRET_KEY and x_api_key != API_SECRET_KEY:
+        raise HTTPException(status_code=401, detail="API Key inválida o ausente.")
+
+
+def _verificar_pin(x_lanzador_pin: str | None):
+    """Protege el acceso al Lanzador Web privado de Verum Auditores."""
+    if LANZADOR_PIN and (x_lanzador_pin or "").strip() != LANZADOR_PIN:
+        raise HTTPException(status_code=401, detail="Código de acceso incorrecto.")
+
+
+# ==============================================================================
+# 1. SALUD Y LANZADOR WEB PRIVADO
+# ==============================================================================
+@app.get("/health")
+def healthcheck():
+    """Comprobación de estado para Easypanel y monitorización de SeviAI."""
+    return {
+        "status": "ok",
+        "service": "SeviAI Motor Auditoria Verum",
+        "openai_configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
+        "n8n_base_url": N8N_BASE_URL,
+    }
+
+
+@app.get("/")
+def servir_lanzador():
+    """Sirve la pantalla limpia del Lanzador Operativo para los auditores de Verum."""
+    return FileResponse(os.path.join(STATIC_DIR, "index.html"))
+
+
+@app.post("/api/auth/verify")
+async def verificar_acceso(request: Request):
+    """Valida el PIN corporativo introducido por el auditor en la pantalla de acceso."""
+    body = await request.json()
+    pin = str(body.get("pin", "")).strip()
+    if pin != LANZADOR_PIN:
+        raise HTTPException(status_code=401, detail="Código de acceso incorrecto.")
+    return {"ok": True}
+
+
+# ==============================================================================
+# 2. PUENTE SEGURO DEL LANZADOR HACIA N8N <-> SHAREPOINT DE VERUM
+# ==============================================================================
+@app.get("/api/lanzador/clientes")
+async def listar_clientes_sharepoint(x_lanzador_pin: str | None = Header(default=None)):
+    """Consulta a n8n la lista real de carpetas dentro de CLIENTES en SharePoint."""
+    _verificar_pin(x_lanzador_pin)
+    url = f"{N8N_BASE_URL}/webhook/verum-sp-explorar"
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(url, json={"accion": "listar_clientes"})
+            resp.raise_for_status()
+            return resp.json()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Error consultando clientes en SharePoint vía n8n: {e}")
+
+
+@app.post("/api/lanzador/explorar")
+async def explorar_carpeta_sharepoint(request: Request, x_lanzador_pin: str | None = Header(default=None)):
+    """Consulta a n8n el contenido (subcarpetas y archivos Excel) de una carpeta de SharePoint."""
+    _verificar_pin(x_lanzador_pin)
+    payload = await request.json()
+    url = f"{N8N_BASE_URL}/webhook/verum-sp-explorar"
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(url, json={"accion": "explorar_carpeta", "folder_id": payload.get("folder_id", "")})
+            resp.raise_for_status()
+            return resp.json()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Error explorando carpeta en SharePoint vía n8n: {e}")
+
+
+@app.post("/api/lanzador/ejecutar")
+async def lanzar_prueba_via_n8n(request: Request, x_lanzador_pin: str | None = Header(default=None)):
+    """
+    Envía la orden de ejecución al flujo orquestador de n8n, que descarga los
+    archivos desde SharePoint, llama a este motor y guarda el resultado de vuelta
+    en la carpeta del área del cliente en SharePoint.
+    """
+    _verificar_pin(x_lanzador_pin)
+    payload = await request.json()
+    url = f"{N8N_BASE_URL}/webhook/verum-sp-ejecutar"
+    try:
+        # Timeout de 5 minutos porque procesar 120.000 filas + OpenAI + subida SharePoint tarda ~40-90s
+        async with httpx.AsyncClient(timeout=300.0) as client:
+            resp = await client.post(url, json=payload)
+            if resp.status_code >= 400:
+                raise HTTPException(status_code=502, detail=f"n8n devolvió error {resp.status_code}: {resp.text[:300]}")
+            return resp.json()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Error ejecutando la prueba en n8n: {e}")
+
+
+# ==============================================================================
+# 3. ENDPOINTS DE CÁLCULO DETERMINISTA + IA (LLAMADOS POR N8N)
+# ==============================================================================
+@app.post("/api/v1/revision-analitica")
+async def endpoint_revision_analitica(
+    cliente: str = Form("Cliente"),
+    archivo_1: UploadFile = File(...),
+    archivo_2: UploadFile = File(...),
+    x_api_key: str | None = Header(default=None),
+):
+    """
+    Recibe dos archivos Excel de Libros Diarios (en cualquier orden: detecta N-1 y N
+    por fechas), ejecuta las 41 pruebas (RA-01 a RA-41) + OpenAI y devuelve el .xlsx.
+    """
+    _verificar_api_key(x_api_key)
+    try:
+        bytes_1 = await archivo_1.read()
+        bytes_2 = await archivo_2.read()
+        excel_bytes, resumen = ejecutar_revision_analitica(
+            bytes_1, archivo_1.filename or "diario_1.xlsx",
+            bytes_2, archivo_2.filename or "diario_2.xlsx",
+            cliente=cliente,
+        )
+        nombre_seguro = quote(resumen["nombre_archivo"])
+        return Response(
+            content=excel_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Content-Disposition": f"attachment; filename=\"{resumen['nombre_archivo']}\"; filename*=UTF-8''{nombre_seguro}",
+                "X-Result-Filename": resumen["nombre_archivo"],
+                "X-Result-Summary": json.dumps(resumen, ensure_ascii=True),
+            },
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error procesando Revisión Analítica: {e}")
+
+
+@app.post("/api/v1/movimiento-inmovilizado")
+async def endpoint_movimiento_inmovilizado(
+    cliente: str = Form("Cliente"),
+    diario_n: UploadFile = File(...),
+    x_api_key: str | None = Header(default=None),
+):
+    """
+    Recibe el Libro Diario del ejercicio N, cumplimenta las dos plantillas oficiales
+    de Verum (5. inmovilizado intangible y 5. inmovilizado material) y devuelve el .xlsx.
+    """
+    _verificar_api_key(x_api_key)
+    try:
+        bytes_n = await diario_n.read()
+        excel_bytes, resumen = ejecutar_movimiento_inmovilizado(
+            bytes_n, diario_n.filename or "diario_n.xlsx", cliente=cliente
+        )
+        nombre_seguro = quote(resumen["nombre_archivo"])
+        return Response(
+            content=excel_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Content-Disposition": f"attachment; filename=\"{resumen['nombre_archivo']}\"; filename*=UTF-8''{nombre_seguro}",
+                "X-Result-Filename": resumen["nombre_archivo"],
+                "X-Result-Summary": json.dumps(resumen, ensure_ascii=True),
+            },
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error procesando Movimiento de Inmovilizado: {e}")
+
+
+@app.post("/api/v1/ejecutar-desde-urls")
+async def endpoint_ejecutar_desde_urls(
+    request: Request,
+    x_api_key: str | None = Header(default=None),
+):
+    """
+    Endpoint unificado llamado por n8n:
+    Recibe JSON con { cliente, tarea, archivos: [{ name, download_url }, ...] },
+    descarga los archivos temporales de SharePoint en memoria (sin almacenar nada
+    en disco ni tocar credenciales OAuth), ejecuta el motor correspondiente y
+    devuelve directamente el archivo Excel (.xlsx) terminado para que n8n lo suba
+    a la carpeta destino del cliente en SharePoint.
+    """
+    _verificar_api_key(x_api_key)
+    try:
+        payload = await request.json()
+        cliente = str(payload.get("cliente", "Cliente")).strip() or "Cliente"
+        tarea = str(payload.get("tarea", "revision_analitica")).strip()
+        archivos_meta = payload.get("archivos") or []
+
+        if not archivos_meta:
+            raise HTTPException(status_code=400, detail="No se recibieron archivos para procesar.")
+
+        # Descargamos los archivos desde las URLs temporales firmadas por SharePoint
+        descargados = []
+        async with httpx.AsyncClient(timeout=90.0, follow_redirects=True) as client:
+            for item in archivos_meta:
+                dl_url = item.get("download_url")
+                if not dl_url:
+                    raise HTTPException(status_code=400, detail=f"Falta download_url para el archivo {item.get('name')}")
+                r = await client.get(dl_url)
+                r.raise_for_status()
+                descargados.append((r.content, item.get("name", "diario.xlsx")))
+
+        if tarea == "revision_analitica":
+            if len(descargados) < 2:
+                raise HTTPException(status_code=400, detail="La Revisión Analítica requiere exactamente 2 archivos Excel.")
+            excel_bytes, resumen = ejecutar_revision_analitica(
+                descargados[0][0], descargados[0][1],
+                descargados[1][0], descargados[1][1],
+                cliente=cliente,
+            )
+        elif tarea == "movimiento_inmovilizado":
+            excel_bytes, resumen = ejecutar_movimiento_inmovilizado(
+                descargados[0][0], descargados[0][1],
+                cliente=cliente,
+            )
+        else:
+            raise HTTPException(status_code=400, detail=f"Tarea no soportada: {tarea}")
+
+        nombre_seguro = quote(resumen["nombre_archivo"])
+        return Response(
+            content=excel_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={
+                "Content-Disposition": f"attachment; filename=\"{resumen['nombre_archivo']}\"; filename*=UTF-8''{nombre_seguro}",
+                "X-Result-Filename": resumen["nombre_archivo"],
+                "X-Result-Summary": json.dumps(resumen, ensure_ascii=True),
+            },
+        )
+    except HTTPException:
+        raise
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error ejecutando prueba '{payload.get('tarea', '')}': {e}")
+

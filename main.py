@@ -18,6 +18,7 @@ POR QUÉ ESTA ARQUITECTURA EN UN SOLO CONTENEDOR DOCKER:
 
 import os
 import json
+import asyncio
 import httpx
 from urllib.parse import quote
 from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Request
@@ -26,6 +27,10 @@ from fastapi.staticfiles import StaticFiles
 
 from motores.revision_analitica import ejecutar_revision_analitica
 from motores.movimiento_inmovilizado import ejecutar_movimiento_inmovilizado
+from motores.area_personal import (
+    ejecutar_area_personal_desde_archivos,
+    _es_archivo_resultado_previo,
+)
 
 
 # Variables de entorno configurables en Easypanel
@@ -118,6 +123,50 @@ async def explorar_carpeta_sharepoint(request: Request, x_lanzador_pin: str | No
         raise HTTPException(status_code=502, detail=f"Error explorando carpeta en SharePoint vía n8n: {e}")
 
 
+async def _recolectar_archivos_sharepoint(client, carpetas_ids, max_profundidad=2):
+    """
+    Explora recursivamente hasta `max_profundidad` niveles en SharePoint (vía n8n)
+    para reunir todos los archivos .xlsx, .xls y .pdf de una carpeta de Área de
+    Personal (incluyendo subcarpetas como MOD_111, Nominas_Mensual, RLC, etc.)
+    sin que el auditor tenga que marcar 30 archivos a mano.
+    """
+    url_exp = f"{N8N_BASE_URL}/webhook/verum-sp-explorar"
+    archivos_encontrados = []
+    vistos_ids = set()
+    carpetas_visitadas = set()
+
+    async def _explorar(fid, profundidad):
+        if not fid or fid in carpetas_visitadas or profundidad > max_profundidad:
+            return
+        carpetas_visitadas.add(fid)
+        r = await client.post(url_exp, json={"accion": "explorar_carpeta", "folder_id": fid})
+        r.raise_for_status()
+        data = r.json()
+
+        for a in data.get("archivos") or []:
+            aid = a.get("id")
+            aname = a.get("name", "")
+            al = aname.lower()
+            if not aid or aid in vistos_ids:
+                continue
+            if not al.endswith((".xlsx", ".xls", ".pdf")):
+                continue
+            if _es_archivo_resultado_previo(aname):
+                continue
+            vistos_ids.add(aid)
+            archivos_encontrados.append({"id": aid, "name": aname})
+
+        if profundidad < max_profundidad:
+            subcarpetas = data.get("carpetas") or []
+            for sub in subcarpetas:
+                await _explorar(sub.get("id"), profundidad + 1)
+
+    for fid in carpetas_ids:
+        await _explorar(fid, 0)
+
+    return archivos_encontrados
+
+
 @app.post("/api/lanzador/ejecutar")
 async def lanzar_prueba_via_n8n(request: Request, x_lanzador_pin: str | None = Header(default=None)):
     """
@@ -129,8 +178,19 @@ async def lanzar_prueba_via_n8n(request: Request, x_lanzador_pin: str | None = H
     payload = await request.json()
     url = f"{N8N_BASE_URL}/webhook/verum-sp-ejecutar"
     try:
-        # Timeout de 5 minutos porque procesar 120.000 filas + OpenAI + subida SharePoint tarda ~40-90s
+        # Timeout de 5 minutos porque procesar diarios grandes + PDFs + subida SharePoint tarda ~30-90s
         async with httpx.AsyncClient(timeout=300.0) as client:
+            # Si es Área de Personal por carpetas, recolectamos todos los archivos (.xlsx/.xls/.pdf) y subcarpetas
+            if payload.get("tarea") == "area_personal" and payload.get("carpetas_origen"):
+                carpetas_ids = [cid for cid in payload["carpetas_origen"] if cid]
+                archivos_rec = await _recolectar_archivos_sharepoint(client, carpetas_ids, max_profundidad=2)
+                if not archivos_rec:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="No se encontraron archivos válidos (.xlsx, .xls o .pdf) en las carpetas seleccionadas para el Área de Personal.",
+                    )
+                payload["archivos"] = archivos_rec
+
             resp = await client.post(url, json=payload)
             if resp.status_code >= 400:
                 raise HTTPException(status_code=502, detail=f"n8n devolvió error {resp.status_code}: {resp.text[:300]}")
@@ -235,16 +295,20 @@ async def endpoint_ejecutar_desde_urls(
         if not archivos_meta:
             raise HTTPException(status_code=400, detail="No se recibieron archivos para procesar.")
 
-        # Descargamos los archivos desde las URLs temporales firmadas por SharePoint
-        descargados = []
-        async with httpx.AsyncClient(timeout=90.0, follow_redirects=True) as client:
-            for item in archivos_meta:
-                dl_url = item.get("download_url")
-                if not dl_url:
-                    raise HTTPException(status_code=400, detail=f"Falta download_url para el archivo {item.get('name')}")
+        # Descargamos los archivos en paralelo (máx. 8 simultáneos) para procesar +30 archivos en pocos segundos
+        sem = asyncio.Semaphore(8)
+
+        async def _descargar_uno(client, item):
+            dl_url = item.get("download_url")
+            if not dl_url:
+                raise HTTPException(status_code=400, detail=f"Falta download_url para el archivo {item.get('name')}")
+            async with sem:
                 r = await client.get(dl_url)
                 r.raise_for_status()
-                descargados.append((r.content, item.get("name", "diario.xlsx")))
+                return (r.content, item.get("name", "archivo.xlsx"))
+
+        async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
+            descargados = await asyncio.gather(*[_descargar_uno(client, it) for it in archivos_meta])
 
         if tarea == "revision_analitica":
             if len(descargados) < 2:
@@ -257,6 +321,11 @@ async def endpoint_ejecutar_desde_urls(
         elif tarea == "movimiento_inmovilizado":
             excel_bytes, resumen = ejecutar_movimiento_inmovilizado(
                 descargados[0][0], descargados[0][1],
+                cliente=cliente,
+            )
+        elif tarea == "area_personal":
+            excel_bytes, resumen = ejecutar_area_personal_desde_archivos(
+                descargados,
                 cliente=cliente,
             )
         else:

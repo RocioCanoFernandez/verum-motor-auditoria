@@ -17,8 +17,13 @@ POR QUÉ ESTA ARQUITECTURA EN UN SOLO CONTENEDOR DOCKER:
 """
 
 import os
+import hmac
+import time
 import json
 import asyncio
+import logging
+import datetime
+from collections import defaultdict, deque
 import httpx
 from urllib.parse import quote
 from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Request
@@ -31,16 +36,29 @@ from motores.area_personal import (
     ejecutar_area_personal_desde_archivos,
     _es_archivo_resultado_previo,
 )
+from motores.deuda_financiera import ejecutar_deuda_financiera_desde_archivos
 
+# Logger estructurado de auditoría y accesos (visible en tiempo real en logs de Easypanel)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logger = logging.getLogger("verum.security")
 
 # Variables de entorno configurables en Easypanel
+# POR QUÉ SIN VALOR POR DEFECTO EN LANZADOR_PIN:
+# Nunca debe existir una clave real o por defecto en el repositorio GitHub. Si la
+# variable LANZADOR_PIN no está configurada en Easypanel, el acceso queda bloqueado.
 API_SECRET_KEY = os.getenv("API_SECRET_KEY", "").strip()
-LANZADOR_PIN = os.getenv("LANZADOR_PIN", "VERUM2026").strip()
+LANZADOR_PIN = os.getenv("LANZADOR_PIN", "").strip()
 N8N_BASE_URL = os.getenv("N8N_BASE_URL", "https://n8n-n8n.npfusf.easypanel.host").rstrip("/")
+
+# Control anti fuerza bruta (máx. 5 intentos fallidos por IP en 15 minutos) y registro en memoria
+MAX_INTENTOS_FALLIDOS = 5
+VENTANA_BLOQUEO_SEG = 900
+_intentos_fallidos_ip: dict[str, deque] = defaultdict(deque)
+_registro_accesos: deque = deque(maxlen=500)
 
 app = FastAPI(
     title="SeviAI - Motor de Auditoría Verum Auditores",
-    version="2.0.0",
+    version="2.2.0",
     description="Motor determinista + IA para automatización de pruebas de auditoría conectado a SharePoint vía n8n.",
 )
 
@@ -49,20 +67,72 @@ if os.path.isdir(STATIC_DIR):
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
+def _ip_cliente(request: Request | None) -> str:
+    """Obtiene la IP real del cliente detrás del proxy inverso de Easypanel."""
+    if request is None:
+        return "desconocida"
+    xff = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if xff:
+        return xff
+    xri = request.headers.get("x-real-ip", "").strip()
+    if xri:
+        return xri
+    return request.client.host if request.client else "desconocida"
+
+
+def _registrar_evento(evento: str, ip: str, ok: bool, detalle: dict | None = None):
+    """Guarda trazabilidad de accesos y ejecuciones en logs de servidor y buffer consultable."""
+    entrada = {
+        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "evento": evento,
+        "ip": ip,
+        "ok": ok,
+        **(detalle or {}),
+    }
+    _registro_accesos.append(entrada)
+    nivel = logging.INFO if ok else logging.WARNING
+    logger.log(nivel, "AUDIT_LOG %s", json.dumps(entrada, ensure_ascii=False))
+
+
+def _comprobar_rate_limit(ip: str):
+    """Bloquea temporalmente IPs con múltiples intentos fallidos de clave."""
+    ahora = time.time()
+    cola = _intentos_fallidos_ip[ip]
+    while cola and (ahora - cola[0]) > VENTANA_BLOQUEO_SEG:
+        cola.popleft()
+    if len(cola) >= MAX_INTENTOS_FALLIDOS:
+        _registrar_evento("rate_limit_bloqueo", ip, False, {"intentos_15m": len(cola)})
+        raise HTTPException(
+            status_code=429,
+            detail="Demasiados intentos fallidos. Espera 15 minutos antes de volver a intentarlo.",
+        )
+
+
 def _verificar_api_key(x_api_key: str | None):
-    """Protege los endpoints internos llamados desde n8n si API_SECRET_KEY está configurada."""
-    if API_SECRET_KEY and x_api_key != API_SECRET_KEY:
+    """Protege los endpoints internos llamados desde n8n y administración."""
+    if not API_SECRET_KEY or not x_api_key or not hmac.compare_digest(x_api_key.strip(), API_SECRET_KEY):
         raise HTTPException(status_code=401, detail="API Key inválida o ausente.")
 
 
-def _verificar_pin(x_lanzador_pin: str | None):
-    """Protege el acceso al Lanzador Web privado de Verum Auditores."""
-    if LANZADOR_PIN and (x_lanzador_pin or "").strip() != LANZADOR_PIN:
+def _verificar_pin(x_lanzador_pin: str | None, request: Request | None = None):
+    """Protege el acceso al Lanzador Web privado de Verum Auditores sin clave por defecto."""
+    ip = _ip_cliente(request)
+    _comprobar_rate_limit(ip)
+    if not LANZADOR_PIN:
+        _registrar_evento("acceso_sin_pin_configurado", ip, False)
+        raise HTTPException(
+            status_code=503,
+            detail="Acceso bloqueado por seguridad: configure LANZADOR_PIN en el servidor.",
+        )
+    pin_recibido = (x_lanzador_pin or "").strip()
+    if not pin_recibido or not hmac.compare_digest(pin_recibido, LANZADOR_PIN):
+        _intentos_fallidos_ip[ip].append(time.time())
+        _registrar_evento("pin_invalido", ip, False, {"ruta": str(request.url.path) if request else ""})
         raise HTTPException(status_code=401, detail="Código de acceso incorrecto.")
 
 
 # ==============================================================================
-# 1. SALUD Y LANZADOR WEB PRIVADO
+# 1. SALUD, AUDITORÍA DE ACCESOS Y LANZADOR WEB PRIVADO
 # ==============================================================================
 @app.get("/health")
 def healthcheck():
@@ -71,8 +141,19 @@ def healthcheck():
         "status": "ok",
         "service": "SeviAI Motor Auditoria Verum",
         "openai_configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
+        "pin_configured": bool(LANZADOR_PIN),
         "n8n_base_url": N8N_BASE_URL,
     }
+
+
+@app.get("/api/admin/access-log")
+def consultar_registro_accesos(x_api_key: str | None = Header(default=None)):
+    """
+    Permite a SeviAI / Ciberseguridad revisar los últimos 500 accesos, intentos
+    fallidos y ejecuciones lanzadas. Protegido exclusivamente por API_SECRET_KEY.
+    """
+    _verificar_api_key(x_api_key)
+    return {"total": len(_registro_accesos), "eventos": list(_registro_accesos)}
 
 
 @app.get("/")
@@ -83,11 +164,28 @@ def servir_lanzador():
 
 @app.post("/api/auth/verify")
 async def verificar_acceso(request: Request):
-    """Valida el PIN corporativo introducido por el auditor en la pantalla de acceso."""
+    """Valida el PIN corporativo introducido por el auditor y registra el acceso."""
+    ip = _ip_cliente(request)
+    _comprobar_rate_limit(ip)
+    if not LANZADOR_PIN:
+        _registrar_evento("login_sin_pin_configurado", ip, False)
+        raise HTTPException(
+            status_code=503,
+            detail="Acceso bloqueado por seguridad: configure LANZADOR_PIN en el servidor.",
+        )
+
     body = await request.json()
     pin = str(body.get("pin", "")).strip()
-    if pin != LANZADOR_PIN:
+    nombre = str(body.get("nombre", "")).strip()[:80]
+    email = str(body.get("email", "")).strip()[:120]
+
+    if not pin or not hmac.compare_digest(pin, LANZADOR_PIN):
+        _intentos_fallidos_ip[ip].append(time.time())
+        _registrar_evento("login_denegado", ip, False, {"nombre": nombre, "email": email})
         raise HTTPException(status_code=401, detail="Código de acceso incorrecto.")
+
+    _intentos_fallidos_ip.pop(ip, None)
+    _registrar_evento("login_ok", ip, True, {"nombre": nombre, "email": email})
     return {"ok": True}
 
 
@@ -95,9 +193,10 @@ async def verificar_acceso(request: Request):
 # 2. PUENTE SEGURO DEL LANZADOR HACIA N8N <-> SHAREPOINT DE VERUM
 # ==============================================================================
 @app.get("/api/lanzador/clientes")
-async def listar_clientes_sharepoint(x_lanzador_pin: str | None = Header(default=None)):
+async def listar_clientes_sharepoint(request: Request, x_lanzador_pin: str | None = Header(default=None)):
     """Consulta a n8n la lista real de carpetas dentro de CLIENTES en SharePoint."""
-    _verificar_pin(x_lanzador_pin)
+    _verificar_pin(x_lanzador_pin, request)
+    _registrar_evento("listar_clientes", _ip_cliente(request), True)
     url = f"{N8N_BASE_URL}/webhook/verum-sp-explorar"
     try:
         async with httpx.AsyncClient(timeout=45.0) as client:
@@ -110,9 +209,10 @@ async def listar_clientes_sharepoint(x_lanzador_pin: str | None = Header(default
 
 @app.post("/api/lanzador/explorar")
 async def explorar_carpeta_sharepoint(request: Request, x_lanzador_pin: str | None = Header(default=None)):
-    """Consulta a n8n el contenido (subcarpetas y archivos Excel) de una carpeta de SharePoint."""
-    _verificar_pin(x_lanzador_pin)
+    """Consulta a n8n el contenido (subcarpetas y archivos) de una carpeta de SharePoint."""
+    _verificar_pin(x_lanzador_pin, request)
     payload = await request.json()
+    _registrar_evento("explorar_carpeta", _ip_cliente(request), True, {"folder_id": str(payload.get("folder_id", ""))[:60]})
     url = f"{N8N_BASE_URL}/webhook/verum-sp-explorar"
     try:
         async with httpx.AsyncClient(timeout=45.0) as client:
@@ -126,16 +226,16 @@ async def explorar_carpeta_sharepoint(request: Request, x_lanzador_pin: str | No
 async def _recolectar_archivos_sharepoint(client, carpetas_ids, max_profundidad=2):
     """
     Explora recursivamente hasta `max_profundidad` niveles en SharePoint (vía n8n)
-    para reunir todos los archivos .xlsx, .xls y .pdf de una carpeta de Área de
-    Personal (incluyendo subcarpetas como MOD_111, Nominas_Mensual, RLC, etc.)
-    sin que el auditor tenga que marcar 30 archivos a mano.
+    para reunir todos los archivos .xlsx, .xls y .pdf de una carpeta de área
+    (Personal: MOD_111, Nominas_Mensual, RLC... | Deuda Financiera: Cartas
+    circularización, Cuadros amortización, CIRBE, Diario...) sin marcarlos uno a uno.
     """
     url_exp = f"{N8N_BASE_URL}/webhook/verum-sp-explorar"
     archivos_encontrados = []
     vistos_ids = set()
     carpetas_visitadas = set()
 
-    async def _explorar(fid, profundidad):
+    async def _explorar(fid, profundidad, ruta_rel=""):
         if not fid or fid in carpetas_visitadas or profundidad > max_profundidad:
             return
         carpetas_visitadas.add(fid)
@@ -151,18 +251,20 @@ async def _recolectar_archivos_sharepoint(client, carpetas_ids, max_profundidad=
                 continue
             if not al.endswith((".xlsx", ".xls", ".pdf")):
                 continue
-            if _es_archivo_resultado_previo(aname):
+            if _es_archivo_resultado_previo(aname) or al.startswith(("deuda_financiera_", "resultado_")):
                 continue
             vistos_ids.add(aid)
-            archivos_encontrados.append({"id": aid, "name": aname})
+            archivos_encontrados.append({"id": aid, "name": aname, "subcarpeta": ruta_rel})
 
         if profundidad < max_profundidad:
             subcarpetas = data.get("carpetas") or []
             for sub in subcarpetas:
-                await _explorar(sub.get("id"), profundidad + 1)
+                sub_nom = sub.get("name", "")
+                nueva_rel = f"{ruta_rel}/{sub_nom}".strip("/")
+                await _explorar(sub.get("id"), profundidad + 1, nueva_rel)
 
     for fid in carpetas_ids:
-        await _explorar(fid, 0)
+        await _explorar(fid, 0, "")
 
     return archivos_encontrados
 
@@ -174,20 +276,32 @@ async def lanzar_prueba_via_n8n(request: Request, x_lanzador_pin: str | None = H
     archivos desde SharePoint, llama a este motor y guarda el resultado de vuelta
     en la carpeta del área del cliente en SharePoint.
     """
-    _verificar_pin(x_lanzador_pin)
+    _verificar_pin(x_lanzador_pin, request)
     payload = await request.json()
+    _registrar_evento(
+        "ejecutar_prueba",
+        _ip_cliente(request),
+        True,
+        {
+            "cliente": str(payload.get("cliente", ""))[:80],
+            "tarea": str(payload.get("tarea", ""))[:40],
+            "email": str(payload.get("email_aviso", ""))[:120],
+        },
+    )
     url = f"{N8N_BASE_URL}/webhook/verum-sp-ejecutar"
     try:
-        # Timeout de 5 minutos porque procesar diarios grandes + PDFs + subida SharePoint tarda ~30-90s
-        async with httpx.AsyncClient(timeout=300.0) as client:
-            # Si es Área de Personal por carpetas, recolectamos todos los archivos (.xlsx/.xls/.pdf) y subcarpetas
-            if payload.get("tarea") == "area_personal" and payload.get("carpetas_origen"):
+        # Timeout de 7 minutos porque procesar diarios + múltiples PDFs escaneados con OpenAI Vision puede tardar 40-150s
+        async with httpx.AsyncClient(timeout=420.0) as client:
+            # Si es Área de Personal o Deuda Financiera por carpetas, recolectamos todos los archivos y subcarpetas
+            tarea_sol = payload.get("tarea")
+            if tarea_sol in ("area_personal", "deuda_financiera") and payload.get("carpetas_origen"):
                 carpetas_ids = [cid for cid in payload["carpetas_origen"] if cid]
                 archivos_rec = await _recolectar_archivos_sharepoint(client, carpetas_ids, max_profundidad=2)
                 if not archivos_rec:
+                    etiqueta = "Área de Personal" if tarea_sol == "area_personal" else "Deuda Financiera (DF01)"
                     raise HTTPException(
                         status_code=400,
-                        detail="No se encontraron archivos válidos (.xlsx, .xls o .pdf) en las carpetas seleccionadas para el Área de Personal.",
+                        detail=f"No se encontraron archivos válidos (.xlsx, .xls o .pdf) en las carpetas seleccionadas para {etiqueta}.",
                     )
                 payload["archivos"] = archivos_rec
 
@@ -305,7 +419,7 @@ async def endpoint_ejecutar_desde_urls(
             async with sem:
                 r = await client.get(dl_url)
                 r.raise_for_status()
-                return (r.content, item.get("name", "archivo.xlsx"))
+                return (r.content, item.get("name", "archivo.xlsx"), item.get("subcarpeta", ""))
 
         async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
             descargados = await asyncio.gather(*[_descargar_uno(client, it) for it in archivos_meta])
@@ -325,6 +439,11 @@ async def endpoint_ejecutar_desde_urls(
             )
         elif tarea == "area_personal":
             excel_bytes, resumen = ejecutar_area_personal_desde_archivos(
+                [(d[0], d[1]) for d in descargados],
+                cliente=cliente,
+            )
+        elif tarea == "deuda_financiera":
+            excel_bytes, resumen = ejecutar_deuda_financiera_desde_archivos(
                 descargados,
                 cliente=cliente,
             )

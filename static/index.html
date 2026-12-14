@@ -548,7 +548,7 @@
           <h2>Elige la prueba a ejecutar y lanza el análisis</h2>
         </div>
 
-        <div class="task-grid" style="grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));">
+        <div class="task-grid" style="grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));">
           <div class="task-card active" id="card-ra" onclick="seleccionarTarea('revision_analitica')">
             <h3>Tarea 4 · Revisión Analítica Diarios (N y N-1)</h3>
             <p>
@@ -567,16 +567,22 @@
               Lectura automática de <strong>carpeta y subcarpetas</strong> (nóminas <code>.xls/.xlsx</code>, Mod. 190, Mod. 111, RLC, plantillas medias, convenio y diarios). Cálculo 100 % determinista, sin tolerancias ni envío de nóminas a IA externa.
             </p>
           </div>
+          <div class="task-card" id="card-df" onclick="seleccionarTarea('deuda_financiera')">
+            <h3>Deuda Financiera · Circularización y CP/LP (DF01)</h3>
+            <p>
+              Lectura automática de <strong>carpeta y subcarpetas</strong> (Libro Diario, CIRBE, cartas bancarias digitales o manuscritas y cuadros de amortización). Concilia al céntimo, separa garantías/avales y genera las 7 pestañas oficiales.
+            </p>
+          </div>
         </div>
 
-        <!-- PANEL ESPECÍFICO DE CARPETAS PARA ÁREA DE PERSONAL -->
+        <!-- PANEL ESPECÍFICO DE CARPETAS PARA PRUEBAS MULTIDOCUMENTO (PERSONAL / DEUDA FINANCIERA) -->
         <div id="personal-folders-box" class="hidden" style="background-color: var(--marfil); border: 1px solid var(--borde); border-radius: 10px; padding: 16px; margin-bottom: 18px;">
-          <div style="font-size: 13px; font-weight: 700; color: var(--negro); margin-bottom: 10px;">
-            📂 Carpetas de documentación para Área de Personal (escaneo automático de subcarpetas)
+          <div id="folders-box-title" style="font-size: 13px; font-weight: 700; color: var(--negro); margin-bottom: 10px;">
+            📂 Carpetas de documentación (escaneo automático de subcarpetas)
           </div>
           <div style="display:grid; grid-template-columns: 1fr 1fr; gap: 14px;">
             <div>
-              <label for="personal-src-select">Carpeta con documentación de Personal:</label>
+              <label id="folders-src-label" for="personal-src-select">Carpeta con documentación de la prueba:</label>
               <select id="personal-src-select"></select>
             </div>
             <div>
@@ -584,8 +590,8 @@
               <select id="personal-diarios-select"></select>
             </div>
           </div>
-          <div style="font-size: 12px; color: var(--gris-oscuro); margin-top: 8px;">
-            No hace falta marcar los archivos uno a uno: el motor leerá automáticamente todos los <code>.xls</code>, <code>.xlsx</code> y <code>.pdf</code> dentro de las carpetas indicadas y sus subcarpetas (<code>MOD_111</code>, <code>Nominas_Mensual</code>, <code>RLC</code>, etc.).
+          <div id="folders-box-help" style="font-size: 12px; color: var(--gris-oscuro); margin-top: 8px;">
+            No hace falta marcar los archivos uno a uno: el motor leerá automáticamente todos los <code>.xls</code>, <code>.xlsx</code> y <code>.pdf</code> dentro de las carpetas indicadas y sus subcarpetas.
           </div>
         </div>
 
@@ -670,7 +676,7 @@
         const res = await fetch('/api/auth/verify', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pin })
+          body: JSON.stringify({ pin, nombre, email })
         });
         if (!res.ok) throw new Error('Clave de acceso incorrecta.');
         PIN_ACTUAL = pin;
@@ -766,7 +772,7 @@
           actual.name.toLowerCase().includes('audit') ||
           carpetas.some(c => {
             const nl = c.name.toLowerCase();
-            return nl.includes('revisi') || nl.includes('diario') || nl.includes('personal');
+            return nl.includes('revisi') || nl.includes('diario') || nl.includes('personal') || nl.includes('deuda') || nl.includes('financ') || nl.includes('banc');
           })
         ) {
           CARPETAS_NIVEL_AREA = [
@@ -787,7 +793,7 @@
         } else {
           grid.innerHTML = carpetas.map(c => {
             const nl = c.name.toLowerCase();
-            const esDestacada = nl.includes('diario') || nl.includes('audit') || nl.includes('personal');
+            const esDestacada = nl.includes('diario') || nl.includes('audit') || nl.includes('personal') || nl.includes('deuda') || nl.includes('financ') || nl.includes('banc');
             return `
               <div class="folder-chip ${esDestacada ? 'highlight' : ''}" onclick="entrarSubcarpeta('${c.id}', '${c.name.replace(/'/g, "\\'")}')">
                 <span>📁</span>
@@ -808,12 +814,12 @@
           `).join('');
           const otrosDocs = archivosPersonal.length - archivosExcel.length;
           if (otrosDocs > 0) {
-            fileList.innerHTML += `<div class="alert-box alert-info" style="margin-top:8px;">📄 Además se detectaron <strong>${otrosDocs} archivo(s) adicionales (.pdf / .xls)</strong> en esta carpeta (listos para Área de Personal).</div>`;
+            fileList.innerHTML += `<div class="alert-box alert-info" style="margin-top:8px;">📄 Además se detectaron <strong>${otrosDocs} archivo(s) adicionales (.pdf / .xls)</strong> en esta carpeta (listos para Área de Personal o Deuda Financiera).</div>`;
           }
         } else if (archivosPersonal.length > 0) {
-          fileList.innerHTML = `<div class="alert-box alert-info" style="margin-top:0;">📄 Se detectaron <strong>${archivosPersonal.length} archivo(s) (.pdf / .xls)</strong> en esta carpeta. Si vas a ejecutar <strong>Área de Personal</strong>, puedes seleccionarla directamente en el Paso 3.</div>`;
+          fileList.innerHTML = `<div class="alert-box alert-info" style="margin-top:0;">📄 Se detectaron <strong>${archivosPersonal.length} archivo(s) (.pdf / .xls)</strong> en esta carpeta. Si vas a ejecutar <strong>Área de Personal</strong> o <strong>Deuda Financiera</strong>, puedes seleccionarla directamente en el Paso 3.</div>`;
         } else {
-          fileList.innerHTML = '<div class="alert-box alert-info" style="margin-top:0;">No hay archivos <code>.xlsx</code> en esta carpeta. Haz clic en <strong>Diarios</strong>, <strong>Personal</strong> o <strong>Audit 2026</strong> para seleccionarlos.</div>';
+          fileList.innerHTML = '<div class="alert-box alert-info" style="margin-top:0;">No hay archivos <code>.xlsx</code> en esta carpeta. Haz clic en <strong>Diarios</strong>, <strong>Personal</strong>, <strong>Deuda Financiera</strong> o <strong>Audit 2026</strong> para seleccionarlos.</div>';
         }
       } catch (err) {
         grid.innerHTML = `<div class="alert-box alert-error">${err.message}</div>`;
@@ -843,7 +849,20 @@
       document.getElementById('card-ra').classList.toggle('active', tarea === 'revision_analitica');
       document.getElementById('card-inm').classList.toggle('active', tarea === 'movimiento_inmovilizado');
       document.getElementById('card-per').classList.toggle('active', tarea === 'area_personal');
-      document.getElementById('personal-folders-box').classList.toggle('hidden', tarea !== 'area_personal');
+      document.getElementById('card-df').classList.toggle('active', tarea === 'deuda_financiera');
+
+      const esPorCarpetas = (tarea === 'area_personal' || tarea === 'deuda_financiera');
+      document.getElementById('personal-folders-box').classList.toggle('hidden', !esPorCarpetas);
+
+      if (tarea === 'area_personal') {
+        document.getElementById('folders-box-title').textContent = '📂 Carpetas de documentación para Área de Personal (escaneo automático de subcarpetas)';
+        document.getElementById('folders-src-label').textContent = 'Carpeta con documentación de Personal:';
+        document.getElementById('folders-box-help').innerHTML = 'No hace falta marcar los archivos uno a uno: el motor leerá automáticamente todos los <code>.xls</code>, <code>.xlsx</code> y <code>.pdf</code> dentro de las carpetas indicadas y sus subcarpetas (<code>MOD_111</code>, <code>Nominas_Mensual</code>, <code>RLC</code>, etc.).';
+      } else if (tarea === 'deuda_financiera') {
+        document.getElementById('folders-box-title').textContent = '📂 Carpetas de documentación para Deuda Financiera DF01 (escaneo automático de subcarpetas)';
+        document.getElementById('folders-src-label').textContent = 'Carpeta con documentación de Deuda Financiera:';
+        document.getElementById('folders-box-help').innerHTML = 'El motor leerá automáticamente el Libro Diario, el PDF de <code>CIRBE</code> y todas las subcarpetas (<code>Cartas circularización</code> digitales o manuscritas y <code>Cuadros amortización</code> escaneados).';
+      }
       actualizarSelectorDestino();
     }
 
@@ -856,19 +875,32 @@
       const opcionesHtml = CARPETAS_NIVEL_AREA.map(c => `<option value="${c.id}" data-name="${c.name}">${c.name}</option>`).join('');
       selDest.innerHTML = opcionesHtml;
       selPer.innerHTML = opcionesHtml;
-      selDia.innerHTML = '<option value="">(Ninguna — los diarios ya están dentro de la carpeta de Personal)</option>' + opcionesHtml;
+      const etiquetaDia = TAREA_ACTUAL === 'deuda_financiera'
+        ? '(Ninguna — el Libro Diario ya está dentro de la carpeta de Deuda Financiera)'
+        : '(Ninguna — los diarios ya están dentro de la carpeta de Personal)';
+      selDia.innerHTML = `<option value="">${etiquetaDia}</option>` + opcionesHtml;
 
       const claveDest = TAREA_ACTUAL === 'revision_analitica'
         ? 'anal'
-        : (TAREA_ACTUAL === 'movimiento_inmovilizado' ? 'inmovil' : 'personal');
+        : (TAREA_ACTUAL === 'movimiento_inmovilizado'
+            ? 'inmovil'
+            : (TAREA_ACTUAL === 'deuda_financiera' ? 'deuda' : 'personal'));
       const encontradaDest = CARPETAS_NIVEL_AREA.find(c => c.name.toLowerCase().includes(claveDest));
       if (encontradaDest) selDest.value = encontradaDest.id;
 
-      const carpPer = CARPETAS_NIVEL_AREA.find(c => {
-        const nl = c.name.toLowerCase();
-        return nl.includes('personal') || nl.includes('nomin') || nl.includes('laboral');
-      });
-      if (carpPer) selPer.value = carpPer.id;
+      if (TAREA_ACTUAL === 'deuda_financiera') {
+        const carpDf = CARPETAS_NIVEL_AREA.find(c => {
+          const nl = c.name.toLowerCase();
+          return nl.includes('deuda') || nl.includes('financ') || nl.includes('banc') || nl.includes('circular');
+        });
+        if (carpDf) selPer.value = carpDf.id;
+      } else {
+        const carpPer = CARPETAS_NIVEL_AREA.find(c => {
+          const nl = c.name.toLowerCase();
+          return nl.includes('personal') || nl.includes('nomin') || nl.includes('laboral');
+        });
+        if (carpPer) selPer.value = carpPer.id;
+      }
 
       const carpDia = CARPETAS_NIVEL_AREA.find(c => c.name.toLowerCase().includes('diario'));
       if (carpDia) selDia.value = carpDia.id;
@@ -904,12 +936,12 @@
       const emailAviso = document.getElementById('auditor-email').value.trim();
 
       let payload;
-      if (TAREA_ACTUAL === 'area_personal') {
-        const carpPerId = document.getElementById('personal-src-select').value;
+      if (TAREA_ACTUAL === 'area_personal' || TAREA_ACTUAL === 'deuda_financiera') {
+        const carpSrcId = document.getElementById('personal-src-select').value;
         const carpDiaId = document.getElementById('personal-diarios-select').value;
-        const carpetasOrigen = [carpPerId, carpDiaId].filter(Boolean);
+        const carpetasOrigen = [carpSrcId, carpDiaId].filter(Boolean);
         if (!carpetasOrigen.length) {
-          errEl.textContent = 'Selecciona al menos una carpeta con la documentación de Área de Personal.';
+          errEl.textContent = 'Selecciona al menos una carpeta con la documentación de la prueba.';
           errEl.classList.remove('hidden');
           return;
         }
@@ -936,9 +968,13 @@
       const btn = document.getElementById('btn-run');
       btn.disabled = true;
       btn.innerHTML = '<span class="spinner"></span> Procesando en SharePoint y generando Excel...';
-      statusEl.innerHTML = TAREA_ACTUAL === 'area_personal'
-        ? '⏳ <strong>Proceso en curso (Área de Personal P01–P05):</strong> escaneando subcarpetas en SharePoint, extrayendo nóminas, Modelo 190, Modelos 111, RLC, plantilla media y convenio, y conciliando contra el Libro Diario. Esto suele tardar entre 25 y 60 segundos...'
-        : '⏳ <strong>Proceso en curso:</strong> descargando diarios desde SharePoint, ejecutando los cálculos deterministas, redactando conclusiones razonadas y guardando el papel de trabajo en vuestra carpeta. Esto suele tardar entre 30 y 90 segundos...';
+      if (TAREA_ACTUAL === 'area_personal') {
+        statusEl.innerHTML = '⏳ <strong>Proceso en curso (Área de Personal P01–P05):</strong> escaneando subcarpetas en SharePoint, extrayendo nóminas, Modelo 190, Modelos 111, RLC, plantilla media y convenio, y conciliando contra el Libro Diario. Esto suele tardar entre 25 y 60 segundos...';
+      } else if (TAREA_ACTUAL === 'deuda_financiera') {
+        statusEl.innerHTML = '⏳ <strong>Proceso en curso (Deuda Financiera DF01):</strong> leyendo Libro Diario, CIRBE, cartas bancarias (digitales y manuscritas con IA Vision) y cuadros de amortización, conciliando posiciones y clasificando corto/largo plazo. Esto suele tardar entre 40 y 120 segundos...';
+      } else {
+        statusEl.innerHTML = '⏳ <strong>Proceso en curso:</strong> descargando diarios desde SharePoint, ejecutando los cálculos deterministas, redactando conclusiones razonadas y guardando el papel de trabajo en vuestra carpeta. Esto suele tardar entre 30 y 90 segundos...';
+      }
       statusEl.classList.remove('hidden');
 
       try {

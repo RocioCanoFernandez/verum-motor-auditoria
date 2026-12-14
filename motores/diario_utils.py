@@ -85,6 +85,11 @@ def _detectar_mapa_columnas(cabeceras):
         elif "asiento" in hl or "entry" in hl or "nº as" in hl:
             if "asiento" not in mapa:
                 mapa["asiento"] = idx
+        elif any(w in hl for w in ("nombre", "título", "titulo", "denominaci")) or (
+            "descripci" in hl and any(c in hl for c in ("cuenta", "subcuenta", "cta"))
+        ):
+            if "nom" not in mapa:
+                mapa["nom"] = idx
         elif "descripci" in hl or "concepto" in hl or "glosa" in hl or "detalle" in hl:
             if "desc" not in mapa:
                 mapa["desc"] = idx
@@ -96,9 +101,6 @@ def _detectar_mapa_columnas(cabeceras):
         ):
             if "cta" not in mapa:
                 mapa["cta"] = idx
-        elif any(w in hl for w in ("nombre", "título", "titulo", "denominaci")):
-            if "nom" not in mapa:
-                mapa["nom"] = idx
         elif "debe" in hl or "cargo" in hl or "debit" in hl:
             if "debe" not in mapa:
                 mapa["debe"] = idx

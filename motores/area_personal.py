@@ -831,50 +831,74 @@ def ejecutar_area_personal(
         b_n1, nom_n1 = archivos_dict["diario_n1"]
         info_n1 = _extraer_saldos_ejercicio_anterior(b_n1, nom_n1)
 
+    avisos_lectura = []
+
     # --- 3.3. Carga de Nóminas Mensuales y Anual ---
     nom_mes = {}
     for b, n in archivos_dict.get("nominas_mensuales", []):
         m = _detectar_mes_nombre_archivo(n)
-        if m:
+        if not m:
+            continue
+        try:
             nom_mes[m] = _parsear_resumen_nomina_excel(b, n)
+        except Exception as exc:
+            avisos_lectura.append(("Nómina mensual no leída", n, str(exc)))
 
     nom_anual = None
     if archivos_dict.get("nomina_anual"):
         b_an, n_an = archivos_dict["nomina_anual"]
-        nom_anual = _parsear_resumen_nomina_excel(b_an, n_an)
+        try:
+            nom_anual = _parsear_resumen_nomina_excel(b_an, n_an)
+        except Exception as exc:
+            avisos_lectura.append(("Resumen anual nóminas no leído", n_an, str(exc)))
 
     # --- 3.4. Carga de Modelo 190 ---
     m190 = None
     if archivos_dict.get("modelo_190"):
         b_190, n_190 = archivos_dict["modelo_190"]
-        m190 = _parsear_modelo_190_pdf(b_190, n_190)
+        try:
+            m190 = _parsear_modelo_190_pdf(b_190, n_190)
+        except Exception as exc:
+            avisos_lectura.append(("Modelo 190 no leído", n_190, str(exc)))
 
     # --- 3.5. Carga de Modelos 111 ---
     m111_mes = {}
     for b, n in archivos_dict.get("modelos_111", []):
-        info_111 = _parsear_modelo_111_pdf(b, n)
-        if info_111["mes"]:
-            m111_mes[info_111["mes"]] = info_111
+        try:
+            info_111 = _parsear_modelo_111_pdf(b, n)
+            if info_111["mes"]:
+                m111_mes[info_111["mes"]] = info_111
+        except Exception as exc:
+            avisos_lectura.append(("Modelo 111 no leído", n, str(exc)))
 
     # --- 3.6. Carga de RLCs ---
     rlc_mes = {}
     for b, n in archivos_dict.get("rlcs", []):
-        info_rlc = _parsear_rlc_pdf(b, n)
-        if info_rlc["mes"]:
-            rlc_mes[info_rlc["mes"]] = info_rlc
+        try:
+            info_rlc = _parsear_rlc_pdf(b, n)
+            if info_rlc["mes"]:
+                rlc_mes[info_rlc["mes"]] = info_rlc
+        except Exception as exc:
+            avisos_lectura.append(("RLC no leído", n, str(exc)))
 
     # --- 3.7. Carga de Plantillas Medias (N y N-1) ---
     pm_por_anio = {}
     for b, n in archivos_dict.get("plantillas_medias", []):
-        info_pm = _parsear_plantilla_media_pdf(b, n)
-        if info_pm["anio"]:
-            pm_por_anio[info_pm["anio"]] = info_pm
+        try:
+            info_pm = _parsear_plantilla_media_pdf(b, n)
+            if info_pm["anio"]:
+                pm_por_anio[info_pm["anio"]] = info_pm
+        except Exception as exc:
+            avisos_lectura.append(("Plantilla media no leída", n, str(exc)))
 
     # --- 3.8. Carga de Convenio Colectivo ---
     convenio = None
     if archivos_dict.get("convenio"):
         b_conv, n_conv = archivos_dict["convenio"]
-        convenio = _parsear_convenio_pdf(b_conv, n_conv, anio_n)
+        try:
+            convenio = _parsear_convenio_pdf(b_conv, n_conv, anio_n)
+        except Exception as exc:
+            avisos_lectura.append(("Convenio colectivo no leído", n_conv, str(exc)))
 
     # ==========================================================================
     # CÁLCULOS CONTABLES POR MES (DIARIO N, EXCLUYENDO APERTURA Y CIERRE)
@@ -1954,7 +1978,7 @@ def ejecutar_area_personal(
         ),
         (
             "P03", "Seguridad Social: Nóminas ↔ 476 ↔ RLC ↔ Pago",
-            f"476 Anual {_fmt_eur(tot_ss_476_anual)} | RLC Dic {_fmt_eur(rlc_mes[12]['importe']) if 12 in rlc_mes else 'N/A'} | Faltan {p03_rlc_faltantes} RLCs",
+            f"476 Anual {_fmt_eur(tot_ss_476_anual)} | RLC Dic {_fmt_eur(rlc_mes[12]['importe']) if (12 in rlc_mes and rlc_mes[12]['importe'] is not None) else 'N/A'} | Faltan {p03_rlc_faltantes} RLCs",
             dif_p03_476, dif_p03_476 / tot_ss_nom_anual if tot_ss_nom_anual else 0.0,
             f"Pendiente {p03_rlc_faltantes} RLCs | Dif. RLC Dic: {_fmt_eur(dif_p03_rlc_dic)}" if dif_p03_rlc_dic is not None else f"Pendiente {p03_rlc_faltantes} RLCs",
             "P03. Seg. Social 476 y RLC",
@@ -2006,13 +2030,35 @@ def ejecutar_area_personal(
     # Bloque de notas metodológicas y supervisión profesional
     ws_res["A15"] = "2. NOTAS METODOLÓGICAS, DOCUMENTACIÓN PENDIENTE Y SUPERVISIÓN DEL AUDITOR"
     ws_res["A15"].font = f_sec
+    faltantes_res = []
+    if len(nom_mes) < 12:
+        faltantes_res.append(f"Nóminas mensuales: {len(nom_mes)}/12")
+    if not nom_anual:
+        faltantes_res.append("Resumen anual de nóminas: pendiente/no reconocido")
+    if not m190:
+        faltantes_res.append("Modelo 190: pendiente")
+    if len(m111_mes) < 12:
+        faltantes_res.append(f"Modelos 111: {len(m111_mes)}/12")
+    if p03_rlc_faltantes > 0:
+        faltantes_res.append(f"RLCs: {12 - p03_rlc_faltantes}/12")
+    if not pm_por_anio:
+        faltantes_res.append("Plantillas medias: pendientes")
+    if not convenio:
+        faltantes_res.append("Convenio colectivo: pendiente")
+    txt_doc_pend = (
+        "Documentación pendiente o parcial detectada: " + " | ".join(faltantes_res) + "."
+        if faltantes_res
+        else "Todas las fuentes documentales esperadas se procesaron al 100 %."
+    )
+    if avisos_lectura:
+        txt_doc_pend += f" Avisos de formato en {len(avisos_lectura)} archivo(s) (ver pestaña 'Trazabilidad Fuentes')."
+
     notas_ej = [
-        ("Documentación pendiente detectada",
-         f"En P03 solo se han aportado {12 - p03_rlc_faltantes} de 12 RLC mensuales (faltan {p03_rlc_faltantes} meses, marcados como 'Pendiente RLC'). El resto de fuentes (Diarios N y N-1, 12 nóminas mensuales, Resumen Anual, 12 Modelos 111, Modelo 190, 2 Plantillas Medias y Convenio BOE) se procesaron al 100 %."),
+        ("Documentación detectada y pendiente", txt_doc_pend),
         ("Tratamiento de cierre contable",
-         f"Se han detectado y excluido automáticamente los asientos de cierre/regularización del Diario {anio_n} (Asiento(s): {', '.join(str(x) for x in sorted(cierre_ids_n))}) para no distorsionar diciembre ni confundir el cierre de balance con pagos bancarios."),
+         f"Se han detectado y excluido automáticamente los asientos de cierre/regularización del Diario {anio_n} (Asiento(s): {', '.join(str(x) for x in sorted(cierre_ids_n)) or 'Ninguno'}) para no distorsionar el cierre ni confundir regularizaciones con pagos bancarios."),
         ("Separación fiscal en Mod. 111 y Mod. 190",
-         "Tanto en Modelo 190 como en los 12 Modelos 111 se han aislado estrictamente los Rendimientos del Trabajo (Claves A+E+L en 190 y Casillas 03+06 en 111), excluyendo profesionales (Clave G) y actividades ganaderas/agrícolas (Clave H / Casilla 09)."),
+         "Tanto en Modelo 190 como en los Modelos 111 se aíslan estrictamente los Rendimientos del Trabajo (Claves A+E+L en 190 y Casillas 03+06 en 111), excluyendo profesionales (Clave G) y actividades ganaderas/agrícolas (Clave H / Casilla 09)."),
         ("Privacidad y rigor determinista",
          "El 100 % de las extracciones y cálculos de este papel de trabajo se han ejecutado de forma determinista en Python sin enviar NIFs, nombres ni salarios de trabajadores a modelos de IA externos."),
         ("Revisión profesional obligatoria",
@@ -2024,7 +2070,7 @@ def ejecutar_area_personal(
         c2 = ws_res.cell(row=idx_n, column=2, value=txt)
         c1.font, c2.font = f_bold, f_norm
         c2.alignment = Alignment(wrap_text=True, vertical="center")
-        ws_res.row_dimensions[idx_n].height = 30
+        ws_res.row_dimensions[idx_n].height = 34
         for ci in range(1, 8):
             ws_res.cell(row=idx_n, column=ci).border = borde
             if idx_n % 2 == 0:
@@ -2061,9 +2107,13 @@ def ejecutar_area_personal(
     inv_docs.append(("RLC Seguridad Social", f"{len(rlc_mes)} archivo(s) PDF (faltan {p03_rlc_faltantes} meses)",
                      ", ".join(f"Mes {k:02d}: {_fmt_eur(v['importe'])}" for k, v in sorted(rlc_mes.items()) if v["importe"] is not None) or "Sin RLC", "P03"))
     for an_pm, d_pm in sorted(pm_por_anio.items()):
-        inv_docs.append((f"Plantilla Media {an_pm}", d_pm["archivo"], f"Plantilla media = {d_pm['plantilla_media']:.2f} empleados", "P02"))
+        pm_txt = f"{d_pm['plantilla_media']:.2f} empleados" if d_pm.get("plantilla_media") is not None else "No localizado"
+        inv_docs.append((f"Plantilla Media {an_pm}", d_pm["archivo"], f"Plantilla media = {pm_txt}", "P02"))
     if convenio:
-        inv_docs.append(("Convenio Colectivo", convenio["archivo"], f"{convenio['denominacion']} ({convenio['cve']}) | Inc. {anio_n} = {convenio['incremento_pct']:.2f} %", "P02"))
+        inc_txt = f"{convenio['incremento_pct']:.2f} %" if convenio.get("incremento_pct") is not None else "No localizado para este ejercicio"
+        inv_docs.append(("Convenio Colectivo", convenio["archivo"], f"{convenio['denominacion']} ({convenio['cve']}) | Inc. {anio_n} = {inc_txt}", "P02"))
+    for tipo_av, arch_av, msg_av in avisos_lectura:
+        inv_docs.append((f"Aviso: {tipo_av}", arch_av, msg_av[:160], "Revisar formato archivo"))
 
     r_tr = 6
     for tipo, arch, dato, prbs in inv_docs:
@@ -2178,6 +2228,13 @@ def ejecutar_area_personal_desde_archivos(lista_archivos, cliente="Cliente"):
     }
     candidatos_diario = []
 
+    # Palabras clave de papeles de trabajo o estados financieros ajenos a los ficheros fuente de Personal
+    EXCLUIR_NOMBRES = (
+        "balance", "pyg", "pérdidas", "perdidas", "comprobaci", "sumas y saldos",
+        "remuneraciones pendientes", "ar sueldos", "cirbe", "cuestionario",
+        "ccaa", "cuentas anuales", "amortiz", "inmovilizado",
+    )
+
     for item in lista_archivos:
         if len(item) == 3:
             data, fn, rel_dir = item
@@ -2191,6 +2248,10 @@ def ejecutar_area_personal_desde_archivos(lista_archivos, cliente="Cliente"):
         fl = fn.lower()
         dl = str(rel_dir or "").lower()
 
+        # Ignoramos papeles de trabajo auxiliares, Balances, PyG y comprobaciones mezclados en las carpetas
+        if any(k in fl for k in EXCLUIR_NOMBRES):
+            continue
+
         if "diario" in fl and fl.endswith(".xlsx"):
             candidatos_diario.append((data, fn))
         elif "190" in fl and fl.endswith(".pdf"):
@@ -2203,27 +2264,36 @@ def ejecutar_area_personal_desde_archivos(lista_archivos, cliente="Cliente"):
             archivos_dict["plantillas_medias"].append((data, fn))
         elif ("convenio" in fl or "boe" in fl) and fl.endswith(".pdf"):
             archivos_dict["convenio"] = (data, fn)
-        elif "anual" in fl and fl.endswith((".xls", ".xlsx")):
-            archivos_dict["nomina_anual"] = (data, fn)
-        elif fl.endswith((".xls", ".xlsx")) and ("nomina" in dl or "nómina" in dl or "resumen" in fl or _detectar_mes_nombre_archivo(fn)):
+        elif ("anual" in fl or "anual" in dl) and fl.endswith((".xls", ".xlsx")) and any(
+            k in fl or k in dl for k in ("nomin", "nómin", "resumen", "coste", "salari", "trabaj")
+        ):
+            # Si hay varios resúmenes anuales (ej. 2025 y 2026), conservamos el más reciente
+            prev = archivos_dict["nomina_anual"]
+            if prev is None or fn > prev[1]:
+                archivos_dict["nomina_anual"] = (data, fn)
+        elif fl.endswith((".xls", ".xlsx")) and (
+            any(k in fl for k in ("nomin", "nómin", "resumen", "coste"))
+            or any(k in dl for k in ("nomina", "nómina", "mensual"))
+        ):
             archivos_dict["nominas_mensuales"].append((data, fn))
-        elif fl.endswith(".xlsx") and "diario" in dl:
+        elif fl.endswith(".xlsx") and "diario" in dl and "copia" not in fl:
             candidatos_diario.append((data, fn))
 
-    # Resolución automática de Diario N (más reciente) y Diario N-1 (ejercicio anterior)
+    # Resolución automática y desduplicación de Diario N (más reciente) y Diario N-1 (ejercicio anterior)
+    # POR QUÉ DESDUPLICAMOS: En carpetas reales suele haber 'E Diario 2025_26.xlsx' y 'E Diario 2025_26 copia.xlsx';
+    # sin desduplicar por ejercicio, ambos empataban como N y N-1 ignorando el verdadero diario del año anterior.
     if len(candidatos_diario) == 1:
         archivos_dict["diario_n"] = candidatos_diario[0]
     elif len(candidatos_diario) >= 2:
-        # Si vienen etiquetados explícitamente como actual / anterior
-        diario_ant = next((c for c in candidatos_diario if "anterior" in c[1].lower()), None)
-        diario_act = next((c for c in candidatos_diario if "actual" in c[1].lower()), None)
+        diario_ant = next((c for c in candidatos_diario if "anterior" in c[1].lower() and "copia" not in c[1].lower()), None)
+        diario_act = next((c for c in candidatos_diario if "actual" in c[1].lower() and "copia" not in c[1].lower()), None)
         if diario_act and diario_ant:
             archivos_dict["diario_n"] = diario_act
             archivos_dict["diario_n1"] = diario_ant
         else:
-            # Ordenamos por año detectado en el nombre o leyendo las primeras filas del diario
-            con_anio = []
+            por_anio = {}
             for data, fn in candidatos_diario:
+                es_copia = ("copia" in fn.lower() or "copy" in fn.lower())
                 m_a = re.search(r"(20\d{2})", fn)
                 if m_a:
                     an = int(m_a.group(1))
@@ -2233,10 +2303,14 @@ def ejecutar_area_personal_desde_archivos(lista_archivos, cliente="Cliente"):
                         an = meta["anio"]
                     except Exception:
                         an = 0
-                con_anio.append((an, data, fn))
-            con_anio.sort(key=lambda t: t[0], reverse=True)
-            archivos_dict["diario_n"] = (con_anio[0][1], con_anio[0][2])
-            archivos_dict["diario_n1"] = (con_anio[1][1], con_anio[1][2])
+                # Preferimos siempre el archivo original sobre una 'copia' del mismo ejercicio
+                if an not in por_anio or (por_anio[an][0] and not es_copia):
+                    por_anio[an] = (es_copia, data, fn)
+
+            anios_ord = sorted(por_anio.keys(), reverse=True)
+            archivos_dict["diario_n"] = (por_anio[anios_ord[0]][1], por_anio[anios_ord[0]][2])
+            if len(anios_ord) >= 2:
+                archivos_dict["diario_n1"] = (por_anio[anios_ord[1]][1], por_anio[anios_ord[1]][2])
 
     if not archivos_dict["diario_n"]:
         raise ValueError(

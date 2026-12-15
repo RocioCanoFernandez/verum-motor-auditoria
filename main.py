@@ -58,7 +58,7 @@ _registro_accesos: deque = deque(maxlen=500)
 
 app = FastAPI(
     title="SeviAI - Motor de Auditoría Verum Auditores",
-    version="2.2.0",
+    version="2.2.1",
     description="Motor determinista + IA para automatización de pruebas de auditoría conectado a SharePoint vía n8n.",
 )
 
@@ -439,7 +439,7 @@ async def endpoint_ejecutar_desde_urls(
             )
         elif tarea == "area_personal":
             excel_bytes, resumen = ejecutar_area_personal_desde_archivos(
-                [(d[0], d[1]) for d in descargados],
+                descargados,
                 cliente=cliente,
             )
         elif tarea == "deuda_financiera":

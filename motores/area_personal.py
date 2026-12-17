@@ -130,30 +130,142 @@ def _detectar_mes_en_texto(texto):
 # ==============================================================================
 # 1. PARSEADORES DETERMINISTAS DE CADA FUENTE DOCUMENTAL
 # ==============================================================================
+def _leer_hoja_excel_matriz(contenido_bytes, nombre_archivo, hoja_preferida=None):
+    """Lee una hoja de .xls/.xlt/.xlsx en memoria devolviendo (nombre_hoja, matriz_filas, lista_hojas)."""
+    ext = os.path.splitext(nombre_archivo.lower())[1]
+    if ext in (".xls", ".xlt"):
+        wb = xlrd.open_workbook(file_contents=contenido_bytes)
+        nombres = wb.sheet_names()
+        sh_name = nombres[0]
+        if hoja_preferida:
+            for nm in nombres:
+                if hoja_preferida.lower() in nm.lower():
+                    sh_name = nm
+                    break
+        sh = wb.sheet_by_name(sh_name)
+        filas = [[sh.cell_value(r, c) for c in range(sh.ncols)] for r in range(sh.nrows)]
+        return sh_name, filas, nombres
+    wb = openpyxl.load_workbook(io.BytesIO(contenido_bytes), data_only=True, read_only=True)
+    nombres = list(wb.sheetnames)
+    sh_name = nombres[0]
+    if hoja_preferida:
+        for nm in nombres:
+            if hoja_preferida.lower() in nm.lower():
+                sh_name = nm
+                break
+    sh = wb[sh_name]
+    filas = [list(row) for row in sh.iter_rows(values_only=True)]
+    wb.close()
+    return sh_name, filas, nombres
+
+
+def _parsear_resumen_nomina_totales_vertical(filas, nombre_archivo, nombre_hoja):
+    """
+    Lee el formato de Resumen Contable y de Costes multipestaña (pestaña 'Totales',
+    bloque 'TOTALES EMPRESA') donde cada concepto viene en fila vertical y su
+    importe total en la columna 2 (ej. A3Nom / Sage Despachos).
+    """
+    periodo_txt = ""
+    en_empresa = False
+    bruto = 0.0
+    irpf = 0.0
+    liquido = 0.0
+    ss_trabajador = 0.0
+    ss_emp_bruta = 0.0
+    ss_acc_emp = 0.0
+    prestaciones = 0.0
+    total_coste_ss = None
+    embargo = 0.0
+    anticipo = 0.0
+    indemniz = 0.0
+    encontrado_dev = False
+
+    for idx, row in enumerate(filas):
+        c0 = str(row[0] or "").strip() if len(row) > 0 else ""
+        c1_raw = row[1] if len(row) > 1 else None
+        c0u = c0.upper()
+
+        if c0u == "PROCESO" and c1_raw:
+            periodo_txt = str(c1_raw).strip()
+            continue
+        if "TOTALES EMPRESA" in c0u:
+            en_empresa = True
+            continue
+        if "TOTALES DELEGACIONES" in c0u or "TOTALES CENTROS" in c0u:
+            if encontrado_dev:
+                break
+            en_empresa = False
+            continue
+
+        # Si el archivo no trae literal 'TOTALES EMPRESA' pero sí 'TOTAL DEVENGOS', también lo leemos
+        if not en_empresa and "TOTAL DEVENGOS" not in c0u:
+            continue
+
+        val = round(_parse_es_num(c1_raw), 2)
+        if "TOTAL DEVENGOS" in c0u:
+            bruto = val
+            encontrado_dev = True
+            en_empresa = True
+        elif "TOTAL LIQUIDO" in c0u or "TOTAL LÍQUIDO" in c0u:
+            liquido = val
+        elif "RETEN.IRPF" in c0u or "RETENCION IRPF" in c0u or "I.R.P.F" in c0u:
+            irpf = round(irpf + abs(val), 2)
+        elif any(k in c0u for k in ("DTO.C.COM", "DTO.ACC", "DTO.MEI", "DTO.DESE", "DTO.FOR", "SEG.SOC.TRAB", "CUOTA OBRERA")):
+            ss_trabajador = round(ss_trabajador + abs(val), 2)
+        elif "COSTE S.S. EMPR" in c0u or "COSTE SS EMPR" in c0u:
+            ss_emp_bruta = round(ss_emp_bruta + abs(val), 2)
+        elif "COSTE ACC. EMPR" in c0u:
+            ss_acc_emp = round(ss_acc_emp + abs(val), 2)
+        elif "PRESTACIONES" in c0u and "TOTAL" not in c0u:
+            prestaciones = round(prestaciones + abs(val), 2)
+        elif "TOTAL COSTE S.S" in c0u or "TOTAL COSTE SS" in c0u:
+            total_coste_ss = val
+        elif "EMB.SALAR" in c0u or "EMBARGO" in c0u:
+            embargo = round(embargo + abs(val), 2)
+        elif "ANTICIPO" in c0u:
+            anticipo = round(anticipo + abs(val), 2)
+        elif "INDEMNIZ" in c0u:
+            indemniz = round(indemniz + abs(val), 2)
+
+    if not encontrado_dev:
+        return None
+
+    ss_empresa = round(total_coste_ss, 2) if total_coste_ss is not None else round(ss_emp_bruta + ss_acc_emp - prestaciones, 2)
+    return {
+        "archivo": nombre_archivo,
+        "hoja": nombre_hoja,
+        "periodo": periodo_txt,
+        "fila_total": 0,
+        "bruto": round(bruto, 2),
+        "ss_empresa": round(ss_empresa, 2),
+        "ss_trabajador": round(ss_trabajador, 2),
+        "ss_total": round(ss_empresa + ss_trabajador, 2),
+        "irpf": round(irpf, 2),
+        "liquido": round(liquido, 2),
+        "embargo": round(embargo, 2),
+        "anticipo": round(anticipo, 2),
+        "indemniz": round(indemniz, 2),
+        "especie": 0.0,
+    }
+
+
 def _parsear_resumen_nomina_excel(contenido_bytes, nombre_archivo):
     """
     Extrae los totales de un resumen contable de nóminas (.xls o .xlsx).
-    POR QUÉ SE BUSCA POR NOMBRE DE CABECERA Y NO POR ÍNDICE FIJO:
-    Incluso dentro de la misma empresa (ej. meses con paga extra como junio o
-    diciembre, o atrasos en febrero), el ERP añade columnas vacías desplazando
-    la columna BRUTO o C.EMPRESA hacia la derecha. Mapear por cabecera garantiza
-    exactitud del 100 % en cualquier mes y en cualquier programa de nóminas.
+    Soporta los dos grandes formatos reales de los ERP de nóminas en España:
+      1. Formato vertical multipestaña con pestaña 'Totales' ('TOTALES EMPRESA'
+         con TOTAL DEVENGOS, TOTAL COSTE S.S., TOTAL LIQUIDO, RETEN.IRPF...).
+      2. Formato horizontal por columnas (BRUTO, C.OBRERA, I.R.P.F., LÍQUIDO,
+         C.EMPRESA) con fila final 'TOTAL EMPRESA'.
     """
-    ext = os.path.splitext(nombre_archivo.lower())[1]
-    filas = []
+    # 1. Intentamos primero la pestaña 'Totales' si existe (formato A3Nom / Sage multipestaña)
+    sh_tot, filas_tot, hojas = _leer_hoja_excel_matriz(contenido_bytes, nombre_archivo, hoja_preferida="Totales")
+    res_vert = _parsear_resumen_nomina_totales_vertical(filas_tot, nombre_archivo, sh_tot)
+    if res_vert is not None:
+        return res_vert
 
-    if ext == ".xls":
-        wb = xlrd.open_workbook(file_contents=contenido_bytes)
-        sh = wb.sheet_by_index(0)
-        for r in range(sh.nrows):
-            filas.append([sh.cell_value(r, c) for c in range(sh.ncols)])
-    else:
-        wb = openpyxl.load_workbook(io.BytesIO(contenido_bytes), data_only=True, read_only=True)
-        sh = wb[wb.sheetnames[0]]
-        for row in sh.iter_rows(values_only=True):
-            filas.append(list(row))
-        wb.close()
-
+    # 2. Si no es formato vertical, leemos la primera hoja en formato horizontal por cabeceras
+    _, filas, _ = _leer_hoja_excel_matriz(contenido_bytes, nombre_archivo, hoja_preferida=None)
     fila_hdr_idx = None
     col_map = {}
     fila_tot_idx = None
@@ -200,7 +312,6 @@ def _parsear_resumen_nomina_excel(contenido_bytes, nombre_archivo):
             return 0.0
         return round(_parse_es_num(fila_tot_vals[c]), 2)
 
-    # Normalizamos a valor positivo los descuentos que en el resumen vienen con signo negativo (C.OBRERA, I.R.P.F., EMBARGO)
     bruto = _get("bruto")
     ss_empresa = abs(_get("ss_empresa"))
     ss_trabajador = abs(_get("ss_trabajador"))
@@ -208,9 +319,12 @@ def _parsear_resumen_nomina_excel(contenido_bytes, nombre_archivo):
     liquido = _get("liquido")
     embargo = abs(_get("embargo"))
     especie = abs(_get("especie"))
+    anticipo = abs(_get("anticipo"))
 
     return {
         "archivo": nombre_archivo,
+        "hoja": hojas[0] if hojas else "",
+        "periodo": "",
         "fila_total": fila_tot_idx + 1,
         "bruto": round(bruto, 2),
         "ss_empresa": round(ss_empresa, 2),
@@ -219,8 +333,94 @@ def _parsear_resumen_nomina_excel(contenido_bytes, nombre_archivo):
         "irpf": round(irpf, 2),
         "liquido": round(liquido, 2),
         "embargo": round(embargo, 2),
+        "anticipo": round(anticipo, 2),
+        "indemniz": 0.0,
         "especie": round(especie, 2),
     }
+
+
+def _parsear_ficha_historica_excel(contenido_bytes, nombre_archivo):
+    """
+    Lee una 'Ficha Histórica' de acumulados mensuales por trabajador (.xlt/.xls/.xlsx)
+    donde cada trabajador tiene bloque de filas (DEVENGOS, RETEN.IRPF, DTO.*,
+    TOTAL LIQUI, COSTE, ANTICIPO, EMB.SALAR.) y columnas de Enero a Diciembre.
+    Devuelve: (anio_ficha, {mes_int: {bruto, ss_empresa, ss_trabajador, ss_total, irpf, liquido, embargo, anticipo, archivo}}).
+    """
+    _, filas, _ = _leer_hoja_excel_matriz(contenido_bytes, nombre_archivo, hoja_preferida=None)
+    anio_ficha = None
+    col_mes = {}  # col_idx -> mes 1..12
+    meses_hdr = {
+        "enero": 1, "febrero": 2, "marzo": 3, "abril": 4, "mayo": 5, "junio": 6,
+        "julio": 7, "agosto": 8, "sept": 9, "octub": 10, "noviem": 11, "diciem": 12,
+    }
+    acum = defaultdict(lambda: {
+        "archivo": nombre_archivo, "bruto": 0.0, "ss_empresa": 0.0, "coste_total": 0.0, "ss_trabajador": 0.0,
+        "ss_total": 0.0, "irpf": 0.0, "liquido": 0.0, "embargo": 0.0, "anticipo": 0.0, "especie": 0.0,
+    })
+
+    for row in filas:
+        c0 = str(row[0] or "").strip() if len(row) > 0 else ""
+        c0u = c0.upper()
+        if anio_ficha is None and "FICHA DE ACUMULADOS" in c0u:
+            m_a = re.search(r"(2[.\s]?\d{3})", c0)
+            if m_a:
+                anio_ficha = int(re.sub(r"\D", "", m_a.group(1)))
+        if c0u == "CONCEPTO":
+            col_mes = {}
+            for ci, v in enumerate(row):
+                vl = str(v or "").strip().lower()
+                for kw, num_m in meses_hdr.items():
+                    if vl.startswith(kw):
+                        col_mes[ci] = num_m
+                        break
+            continue
+        if not col_mes:
+            continue
+
+        campo = None
+        if c0u == "DEVENGOS":
+            campo = "bruto"
+        elif "RETEN.IRPF" in c0u:
+            campo = "irpf"
+        elif c0u in ("DTO.C.COM", "DTO.ACC.", "DTO.MEI", "DTO.DESE", "DTO.FOR"):
+            campo = "ss_trabajador"
+        elif c0u == "TOTAL LIQUI":
+            campo = "liquido"
+        elif c0u == "COSTE":
+            campo = "ss_empresa"
+        elif c0u == "COSTE TOTAL":
+            campo = "coste_total"
+        elif "EMB.SALAR" in c0u:
+            campo = "embargo"
+        elif "ANTICIPO" in c0u:
+            campo = "anticipo"
+
+        if not campo:
+            continue
+
+        for ci, num_m in col_mes.items():
+            if ci < len(row):
+                v = round(_parse_es_num(row[ci]), 2)
+                if abs(v) > 0.0001:
+                    acum[num_m][campo] = round(acum[num_m][campo] + v, 2)
+
+    if anio_ficha is None:
+        m_fn = re.search(r"(20\d{2})", nombre_archivo)
+        anio_ficha = int(m_fn.group(1)) if m_fn else None
+
+    res = {}
+    for m, d in acum.items():
+        if abs(d["bruto"]) > 0.005 or abs(d["ss_empresa"]) > 0.005 or abs(d["liquido"]) > 0.005:
+            # POR QUÉ USAMOS (COSTE TOTAL - DEVENGOS) CUANDO EXISTE:
+            # En las fichas históricas (A3Nom/Sage), 'COSTE' recoge la SS empresa bruta
+            # antes de descontar las prestaciones delegadas por IT/Accidente a cargo de la TGSS,
+            # mientras que 'COSTE TOTAL' = DEVENGOS + SS empresa neta (coincide al céntimo con
+            # el 'TOTAL COSTE S.S.' del Resumen Contable y de Costes y con las cuentas 642 y 476).
+            if abs(d["coste_total"]) > 0.005:
+                d["ss_empresa"] = round(d["coste_total"] - d["bruto"], 2)
+            d["ss_total"] = round(d["ss_empresa"] + d["ss_trabajador"], 2)
+            res[m] = d
+    return anio_ficha, res
 
 
 def _parsear_modelo_190_pdf(contenido_bytes, nombre_archivo):
@@ -412,9 +612,14 @@ def _parsear_modelo_111_pdf(contenido_bytes, nombre_archivo):
     y_28 = y_ref.get("28", 565.5)
     y_30 = y_ref.get("30", 613.3)
 
+    anio_111 = None
     for x0, y0, t in items:
-        # Periodo (arriba derecha, y ~ 113, x > 500)
-        if 95 <= y0 <= 135 and x0 > 500 and re.match(r"^(0[1-9]|1[0-2]|[1-4]T)$", t):
+        # Ejercicio (arriba derecha, y ~ 95..135, x > 430)
+        if 85 <= y0 <= 138 and x0 > 430 and re.match(r"^(20\d{2})$", t):
+            anio_111 = int(t)
+            continue
+        # Periodo (arriba derecha, y ~ 95..135, x > 495)
+        if 85 <= y0 <= 138 and x0 > 495 and re.match(r"^(0[1-9]|1[0-2]|[1-4]T)$", t):
             casillas["periodo"] = t
             continue
 
@@ -469,15 +674,39 @@ def _parsear_modelo_111_pdf(contenido_bytes, nombre_archivo):
         elif abs(y0 - y_30) <= 6 and x0 >= 475 and es_dec:
             casillas["30"] = round(val, 2)
 
+    p2_txt = p2.get_text("text")
     doc.close()
 
-    mes = int(casillas["periodo"]) if re.match(r"^(0[1-9]|1[0-2])$", casillas["periodo"]) else _detectar_mes_nombre_archivo(nombre_archivo)
+    # Fallback para ejercicio y periodo si no coincidió por coordenada exacta (ej. '2025\n4T' tras MINISTERIO DE HACIENDA)
+    if not casillas["periodo"] or anio_111 is None:
+        m_ap = re.search(r"\b(20\d{2})\s*\n\s*(0[1-9]|1[0-2]|[1-4]T)\b", p2_txt)
+        if m_ap:
+            if anio_111 is None:
+                anio_111 = int(m_ap.group(1))
+            if not casillas["periodo"]:
+                casillas["periodo"] = m_ap.group(2)
+    if not casillas["periodo"]:
+        m_fn_t = re.search(r"\b([1-4]T)\b", nombre_archivo, re.IGNORECASE)
+        if m_fn_t:
+            casillas["periodo"] = m_fn_t.group(1).upper()
+
+    periodo_final = casillas["periodo"]
+    es_trimestral = bool(re.match(r"^[1-4]T$", periodo_final))
+    mes = int(periodo_final) if re.match(r"^(0[1-9]|1[0-2])$", periodo_final) else (
+        None if es_trimestral else _detectar_mes_nombre_archivo(nombre_archivo)
+    )
+    trimestre = int(periodo_final[0]) if es_trimestral else None
+    if not periodo_final and mes:
+        periodo_final = f"{mes:02d}"
     total_ingresar = casillas["30"] or (_parse_es_num(m_imp1.group(1)) if m_imp1 else 0.0)
 
     return {
         "archivo": nombre_archivo,
+        "anio": anio_111,
         "mes": mes,
-        "periodo": casillas["periodo"] or (f"{mes:02d}" if mes else ""),
+        "trimestre": trimestre,
+        "es_trimestral": es_trimestral,
+        "periodo": periodo_final,
         "fecha_presentacion": m_fecha.group(1) if m_fecha else "",
         "justificante": m_just.group(1) if m_just else "",
         "csv": m_csv.group(1) if m_csv else "",
@@ -499,22 +728,25 @@ def _parsear_rlc_pdf(contenido_bytes, nombre_archivo):
     txt = "\n".join(pg.get_text("text") for pg in doc)
     doc.close()
 
-    # Periodo de liquidación ej: "12/2025 - 12/2025"
+    # Periodo de liquidación ej: "12/2025 - 12/2025" o "09/2026 - 09/2026"
     mes = None
+    anio = None
     periodo_str = ""
     m_per = re.search(r"(\d{2})/(\d{4})\s*-\s*(\d{2})/(\d{4})", txt)
     if m_per:
         mes = int(m_per.group(1))
+        anio = int(m_per.group(2))
         periodo_str = f"{m_per.group(1)}/{m_per.group(2)}"
     else:
         mes = _detectar_mes_nombre_archivo(nombre_archivo)
+        m_a = re.search(r"(20\d{2})", nombre_archivo)
+        anio = int(m_a.group(1)) if m_a else None
 
     # LIQUIDO DE TOTALES (el número suele ir justo en la línea anterior o posterior)
     importe = None
     lineas = [l.strip() for l in txt.splitlines() if l.strip()]
     for i, l in enumerate(lineas):
         if "LIQUIDO DE TOTALES" in l.upper():
-            # Buscar importe en la misma línea, anterior o siguiente
             for cand in [l, lineas[i - 1] if i > 0 else "", lineas[i + 1] if i + 1 < len(lineas) else ""]:
                 m = re.search(r"(-?\d{1,3}(?:\.\d{3})*,\d{2})", cand)
                 if m:
@@ -528,6 +760,7 @@ def _parsear_rlc_pdf(contenido_bytes, nombre_archivo):
 
     return {
         "archivo": nombre_archivo,
+        "anio": anio,
         "mes": mes,
         "periodo": periodo_str,
         "importe": round(importe, 2) if importe is not None else None,
@@ -538,40 +771,52 @@ def _parsear_rlc_pdf(contenido_bytes, nombre_archivo):
 
 
 def _parsear_plantilla_media_pdf(contenido_bytes, nombre_archivo):
-    """Extrae el Número Medio de Trabajadores y ejercicio desde el informe de Plantilla Media de la TGSS."""
+    """
+    Extrae el Número Medio de Trabajadores y ejercicio desde el informe de Plantilla Media de la TGSS.
+    POR QUÉ USAMOS EL AÑO DE LA FECHA FINAL DEL PERIODO:
+    En ejercicios naturales (01-01-2025 y 31-12-2025) ambos años coinciden (2025);
+    en ejercicios partidos (01-10-2024 y 30-09-2025 -> ejercicio 2025; 01-10-2025 y
+    30-09-2026 -> ejercicio 2026), el ejercicio contable es siempre el año de cierre.
+    """
     doc = pymupdf.open(stream=contenido_bytes, filetype="pdf")
     txt = "\n".join(pg.get_text("text") for pg in doc)
     doc.close()
 
-    # Buscamos año (periodo 01-01-2025 a 31-12-2025 o en el nombre del archivo)
     anio = None
-    m_rango = re.search(r"01[-/.]01[-/.](20\d{2})", txt)
+    periodo_txt = ""
+    m_rango = re.search(
+        r"(\d{2}[-/.]\d{2}[-/.](20\d{2}))\s+(?:y|a|al|-)\s+(\d{2}[-/.]\d{2}[-/.](20\d{2}))",
+        txt,
+        re.IGNORECASE,
+    )
     if m_rango:
-        anio = int(m_rango.group(1))
+        anio = int(m_rango.group(4))
+        periodo_txt = f"{m_rango.group(1)} a {m_rango.group(3)}"
     else:
-        m_a = re.search(r"(20\d{2})", nombre_archivo)
+        m_a = re.findall(r"(20\d{2})", nombre_archivo)
         if m_a:
-            anio = int(m_a.group(1))
+            anio = int(m_a[-1])
 
-    # Buscamos número medio de trabajadores (ej. "48,09" junto a "Número medio" o "NÚMERO MEDIO" o "Total")
     plantilla = None
-    m_pm = re.search(r"(?:n[uú]mero\s+medio[^\d]{0,80}|plantilla\s+media[^\d]{0,80}|media\s+de\s+trabajadores[^\d]{0,80})(\d{1,5}[.,]\d{2})", txt, re.IGNORECASE)
+    m_pm = re.search(
+        r"(?:es\s*:\s*|n[uú]mero\s+medio[^\d]{0,80}|plantilla\s+media[^\d]{0,160}es\s*:\s*)(\d{1,5}[.,]\d{2})",
+        txt,
+        re.IGNORECASE,
+    )
     if m_pm:
         plantilla = _parse_es_num(m_pm.group(1))
     else:
-        # En el informe estándar de TGSS aparece la línea con el total decimal tras la fecha final
         lineas = [l.strip() for l in txt.splitlines() if l.strip()]
         for i, l in enumerate(lineas):
             if "TRABAJADORES EN ALTA" in l.upper() or "MEDIA" in l.upper() or "TOTAL" in l.upper():
                 for j in range(max(0, i - 1), min(len(lineas), i + 5)):
-                    m = re.match(r"^(\d{1,5},\d{2})$", lineas[j])
+                    m = re.match(r"^(\d{1,5},\d{2})\.?$", lineas[j])
                     if m:
                         plantilla = _parse_es_num(m.group(1))
                         break
             if plantilla is not None:
                 break
         if plantilla is None:
-            # Último recurso: buscar valores decimales con 2 decimales que no sean fechas ni códigos
             decs = re.findall(r"\b(\d{1,4},\d{2})\b", txt)
             if decs:
                 plantilla = _parse_es_num(decs[-1])
@@ -579,15 +824,15 @@ def _parsear_plantilla_media_pdf(contenido_bytes, nombre_archivo):
     return {
         "archivo": nombre_archivo,
         "anio": anio,
+        "periodo": periodo_txt,
         "plantilla_media": round(plantilla, 2) if plantilla is not None else None,
     }
 
 
 def _parsear_convenio_pdf(contenido_bytes, nombre_archivo, anio_objetivo):
     """
-    Extrae de forma determinista del PDF oficial del BOE los metadatos exigidos
-    en la regla P02 paso 7: denominación, código, ámbito, vigencia, artículo/anexo
-    salarial, publicación oficial, fecha, CVE y porcentaje de incremento salarial.
+    Extrae de forma determinista del PDF oficial del BOE/BOP los metadatos y
+    porcentaje de incremento salarial aplicable al ejercicio auditado.
     """
     doc = pymupdf.open(stream=contenido_bytes, filetype="pdf")
     p1 = doc[0].get_text("text") if len(doc) > 0 else ""
@@ -596,52 +841,54 @@ def _parsear_convenio_pdf(contenido_bytes, nombre_archivo, anio_objetivo):
     num_pags = len(doc)
     doc.close()
 
-    # Denominación y código de convenio
-    m_den = re.search(r"(Convenio colectivo[^\n\.]+)", p1, re.IGNORECASE)
-    m_cod = re.search(r"C[oó]digo de\s*Convenio\s*n\.?º?\s*(\d+)", p1, re.IGNORECASE)
+    m_den = re.search(r"(Convenio colectivo[^\n\.”\"]+)", p1, re.IGNORECASE)
+    m_cod = re.search(r"(?:c[oó]digo|n[uú]mero)\s+de\s+convenio(?:\s+colectivo)?\s*(?:n\.?º?)?\s*(\d{8,})", p1, re.IGNORECASE)
     m_cve = re.search(r"cve:\s*(BOE-[A-Z]-\d{4}-\d+)", full_txt, re.IGNORECASE)
-    m_boe_fecha = re.search(r"((?:Lunes|Martes|Miércoles|Jueves|Viernes|Sábado|Domingo)\s+\d{1,2}\s+de\s+[a-z]+\s+de\s+\d{4})", p1, re.IGNORECASE)
+    m_boe_fecha = re.search(r"((?:Lunes|Martes|Miércoles|Jueves|Viernes|Sábado|Domingo)[,\s]+\d{1,2}\s+de\s+[a-z]+\s+de\s+\d{4})", p1, re.IGNORECASE)
     m_res = re.search(r"(Resolución de \d{1,2} de [a-z]+ de \d{4}[^\n]+)", p1, re.IGNORECASE)
-    m_vig = re.search(r"vigencia[^\n\.]{0,120}(20\d{2})[^\n\.]{0,60}(20\d{2})", p1 + "\n" + p2, re.IGNORECASE)
+    m_vig = re.search(r"(?:vigencia[^\n\.]{0,120}|convenio[^\n]{0,80})(20\d{2})\s*[-–a]\s*(20\d{2})", p1 + "\n" + p2, re.IGNORECASE)
 
-    # Incremento salarial para el año objetivo (ej. 2025)
     inc_pct = None
     ref_articulo = ""
 
-    # Buscamos primero en tablas provisionales/definitivas para el año objetivo
-    pat_tabla = re.compile(
-        rf"Tabla\s+(?:definitiva|provisional)\s+de\s+salarios\s+para\s+{anio_objetivo}\s*\((\d+(?:[.,]\d+)?)\s*%?\)",
-        re.IGNORECASE,
-    )
-    m_tab = pat_tabla.search(full_txt)
-    if m_tab:
-        inc_pct = _parse_es_num(m_tab.group(1))
-        ref_articulo = f"Anexo 5 (art. 57) y Anexo 16 — Tabla salarial {anio_objetivo}"
-    else:
-        pat_inc = re.compile(
-            rf"Incremento\s+salarial\s+para\s+{anio_objetivo}[^%\n]{{0,180}}(\d+(?:[.,]\d+)?)\s*%",
-            re.IGNORECASE,
-        )
-        m_inc = pat_inc.search(full_txt)
-        if m_inc:
-            inc_pct = _parse_es_num(m_inc.group(1))
-            ref_articulo = f"Cláusula de incrementos salariales {anio_objetivo}"
+    def _buscar_inc_anio(an):
+        pats = [
+            (rf"Tabla\s+(?:definitiva|provisional|salarial)[^\n]{{0,40}}{an}\s*\((\d+(?:[.,]\d+)?)\s*%?\)", f"Tabla salarial {an}"),
+            (rf"Para\s+el\s+(?:año\s+)?{an}[^%\n]{{0,120}}increment[a-záéíóú]*[^%\n]{{0,80}}(\d+(?:[.,]\d+)?)\s*%", f"Cláusula incremento salarial {an}"),
+            (rf"Incremento\s+salarial\s+para\s+(?:el\s+)?{an}[^%\n]{{0,180}}(\d+(?:[.,]\d+)?)\s*%", f"Cláusula incremento salarial {an}"),
+        ]
+        for pat, etiq in pats:
+            m = re.search(pat, full_txt, re.IGNORECASE)
+            if m:
+                return _parse_es_num(m.group(1)), etiq
+        return None, ""
 
-    # Comprobamos también si existe cláusula de revisión por IPC
+    inc_pct, ref_articulo = _buscar_inc_anio(anio_objetivo)
+    if inc_pct is None:
+        # En ejercicios partidos (ej. Oct 2025 – Sep 2026) o convenios en ultraactividad, probamos año anterior
+        inc_prev, ref_prev = _buscar_inc_anio(anio_objetivo - 1)
+        if inc_prev is not None:
+            inc_pct = inc_prev
+            ref_articulo = f"{ref_prev} (última tabla publicada en el convenio aportado; verificar actualización {anio_objetivo})"
+
     nota_ipc = ""
-    if "IPC interanual" in full_txt:
-        nota_ipc = "Incluye cláusula de revisión salarial por IPC (máx. 1 % adicional si IPC dic. > 3 %)."
+    if re.search(r"\bIPC\b", full_txt):
+        m_ipc = re.search(r"(?:revisi[oó]n\s+salarial[^\n]*|\bIPC\b)[^\n]{0,180}(?:\n[^\n]{0,180})?", full_txt, re.IGNORECASE)
+        nota_ipc = re.sub(r"\s+", " ", m_ipc.group(0)).strip()[:190] if m_ipc else "Incluye cláusula de revisión salarial por IPC."
 
-    ambito = "Estatal" if "estatal" in (m_den.group(1).lower() if m_den else p1.lower()) else "Ver texto del convenio"
+    ambito = "Estatal" if "estatal" in (m_den.group(1).lower() if m_den else p1.lower()) else (
+        "Provincial" if "provincia" in p1.lower() else "Ver texto del convenio"
+    )
+    pub = f"BOE ({m_cve.group(1)})" if m_cve else ("BOP / Boletín Oficial Provincial" if "boletín oficial" in p1.lower() else "Boletín oficial")
 
     return {
         "archivo": nombre_archivo,
         "denominacion": m_den.group(1).strip() if m_den else nombre_archivo,
         "codigo_convenio": m_cod.group(1) if m_cod else "No detectado",
         "ambito": ambito,
-        "vigencia": f"01/01/{m_vig.group(1)} a 31/12/{m_vig.group(2)}" if m_vig else "Ver Art. 4 del convenio",
+        "vigencia": f"{m_vig.group(1)}-{m_vig.group(2)}" if m_vig else "Ver vigencia del convenio",
         "articulo_tablas": ref_articulo or "Ver tablas salariales del documento",
-        "publicacion_oficial": f"BOE ({m_cve.group(1)})" if m_cve else "BOE / Boletín oficial",
+        "publicacion_oficial": pub,
         "fecha_publicacion": m_boe_fecha.group(1) if m_boe_fecha else (m_res.group(1)[:60] if m_res else "Ver documento"),
         "cve": m_cve.group(1) if m_cve else "",
         "incremento_pct": inc_pct,
@@ -666,34 +913,35 @@ def _es_asiento_cierre_o_reg(apunte, asientos_cierre_ids):
 def _detectar_asientos_cierre(apuntes):
     """
     Identifica automáticamente los números de asiento de regularización (PyG) y
-    cierre de balance al 31/12 (excluyendo regularizaciones operativas de IVA o
-    existencias durante el ejercicio).
+    cierre de balance en la fecha real de cierre del ejercicio (31/12 en ejercicios
+    naturales o 30/09 / fecha_max en ejercicios partidos).
     """
+    fechas_todas = [x["fecha"] for x in apuntes if x["fecha"]]
+    if not fechas_todas:
+        return set()
+    fecha_cierre = max(fechas_todas)
+
     cierre_ids = set()
     por_asiento = defaultdict(list)
     for x in apuntes:
         por_asiento[x["asiento"]].append(x)
 
     for as_id, rows in por_asiento.items():
-        fechas = {r["fecha"] for r in rows if r["fecha"]}
-        es_31_dic = any(f.month == 12 and f.day == 31 for f in fechas)
-        if not es_31_dic:
+        en_fecha_cierre = any(r["fecha"] == fecha_cierre for r in rows)
+        if not en_fecha_cierre:
             continue
         if any(r["es_apertura"] for r in rows):
             continue
 
-        # 1. Descripción explícita de cierre de ejercicio
-        if any("cierre ejercicio" in r["desc"].lower() or "asiento de cierre" in r["desc"].lower() for r in rows):
+        if any("cierre ejercicio" in r["desc"].lower() or "asiento de cierre" in r["desc"].lower() or "regulariz" in r["desc"].lower() for r in rows):
             cierre_ids.add(as_id)
             continue
-        # 2. Asiento de regularización de resultados (toca 129 y cuentas 6/7 el 31/12)
         ctas_distintas = {r["cta"] for r in rows}
         tiene_129 = any(c.startswith("129") for c in ctas_distintas)
         tiene_g67 = any(c[:1] in ("6", "7") for c in ctas_distintas)
         if tiene_129 and tiene_g67 and len(ctas_distintas) >= 10:
             cierre_ids.add(as_id)
             continue
-        # 3. Asiento masivo de cierre de balance del 31/12 (>= 25 cuentas distintas)
         if len(ctas_distintas) >= 25:
             cierre_ids.add(as_id)
 
@@ -702,53 +950,50 @@ def _detectar_asientos_cierre(apuntes):
 
 def _extraer_saldos_ejercicio_anterior(ruta_o_bytes, nombre_archivo):
     """
-    Lee el diario del ejercicio anterior (N-1) para P02.
-    SOPORTA DOS FORMATOS REALES:
-      - Caso A: Diario completo del año N-1 (se suman los movimientos operativos
-        de 640 y 642 excluyendo regularización/cierre).
-      - Caso B: Diario parcial de diciembre/cierre (como el de Roal 2024, que solo
-        incluye la pestaña 'diciembre' con el asiento de 'Cierre ejercicio' saldando
-        640 y 642 al Haber). En ese caso se toma el saldo anual exacto del asiento
-        de regularización y se documenta transparentemente en la trazabilidad.
+    Lee el diario del ejercicio anterior (N-1) para P02 (Recálculo SyS).
+    Extrae 640, 641, 642 y 649 tanto de diarios completos (naturales o partidos)
+    como de diarios parciales de cierre (como Roal 2024).
     """
     apuntes, meta = cargar_diario_desde_fuente(ruta_o_bytes, nombre_archivo)
     cierre_ids = _detectar_asientos_cierre(apuntes)
 
-    # Comprobamos cuántos meses distintos tiene el diario N-1
     meses_operativos = {
-        x["mes"] for x in apuntes
-        if x["cta"].startswith(("640", "642")) and not _es_asiento_cierre_o_reg(x, cierre_ids) and not x["es_apertura"]
+        (x["fecha"].year, x["fecha"].month) for x in apuntes
+        if x["fecha"] and x["cta"].startswith(("640", "642")) and not _es_asiento_cierre_o_reg(x, cierre_ids) and not x["es_apertura"]
     }
 
     if len(meses_operativos) >= 6:
-        # Diario completo del ejercicio N-1
         s640 = round(sum(x["debe"] - x["haber"] for x in apuntes if x["cta"].startswith("640") and not _es_asiento_cierre_o_reg(x, cierre_ids)), 2)
         s641 = round(sum(x["debe"] - x["haber"] for x in apuntes if x["cta"].startswith("641") and not _es_asiento_cierre_o_reg(x, cierre_ids)), 2)
         s642 = round(sum(x["debe"] - x["haber"] for x in apuntes if x["cta"].startswith("642") and not _es_asiento_cierre_o_reg(x, cierre_ids)), 2)
-        metodo = f"Suma operativa anual de los {len(meses_operativos)} meses del diario N-1 (excl. cierre)."
+        s649 = round(sum(x["debe"] - x["haber"] for x in apuntes if x["cta"].startswith("649") and not _es_asiento_cierre_o_reg(x, cierre_ids)), 2)
+        metodo = f"Suma operativa anual de los {len(meses_operativos)} meses del diario N-1 (excl. cierre {sorted(cierre_ids)})."
         asientos_ref = "Diario completo N-1"
     else:
-        # Diario de cierre/diciembre: el asiento de regularización abona (Haber) el saldo acumulado anual de 640 y 642
         reg_640 = [x for x in apuntes if x["cta"].startswith("640") and _es_asiento_cierre_o_reg(x, cierre_ids)]
         reg_641 = [x for x in apuntes if x["cta"].startswith("641") and _es_asiento_cierre_o_reg(x, cierre_ids)]
         reg_642 = [x for x in apuntes if x["cta"].startswith("642") and _es_asiento_cierre_o_reg(x, cierre_ids)]
+        reg_649 = [x for x in apuntes if x["cta"].startswith("649") and _es_asiento_cierre_o_reg(x, cierre_ids)]
 
         s640 = round(sum(x["haber"] - x["debe"] for x in reg_640), 2)
         s641 = round(sum(x["haber"] - x["debe"] for x in reg_641), 2)
         s642 = round(sum(x["haber"] - x["debe"] for x in reg_642), 2)
+        s649 = round(sum(x["haber"] - x["debe"] for x in reg_649), 2)
         as_ids = sorted({str(x["asiento"]) for x in (reg_640 + reg_642)})
         metodo = (
-            f"El archivo '{nombre_archivo}' contiene el cierre de diciembre; saldos anuales 640 y 642 "
+            f"El archivo '{nombre_archivo}' contiene solo el cierre; saldos anuales 640/641/642/649 "
             f"extraídos del asiento de regularización/cierre ({', '.join(as_ids)})."
         )
         asientos_ref = f"Asiento cierre {', '.join(as_ids)}"
 
     return {
         "anio": meta["anio"],
+        "fecha_cierre": meta["fecha_max"],
         "archivo": nombre_archivo,
         "cta_640": s640,
         "cta_641": s641,
         "cta_642": s642,
+        "cta_649": s649,
         "metodo": metodo,
         "asientos_ref": asientos_ref,
     }
@@ -818,12 +1063,29 @@ def ejecutar_area_personal(
 
     Devuelve: (excel_bytes, resumen_dict).
     """
-    # --- 3.1. Carga de Diario N ---
+    # --- 3.1. Carga de Diario N y calendario dinámico del ejercicio ---
     diario_n_bytes, diario_n_nom = archivos_dict["diario_n"]
     apuntes_n, meta_n = cargar_diario_desde_fuente(diario_n_bytes, diario_n_nom)
     anio_n = meta_n["anio"]
     anio_n1 = anio_n - 1
+    fecha_ini_n = meta_n["fecha_min"]
+    fecha_fin_n = meta_n["fecha_max"]
+    es_partido = meta_n.get("es_partido", not (fecha_ini_n.month == 1 and fecha_fin_n.month == 12))
     cierre_ids_n = _detectar_asientos_cierre(apuntes_n)
+
+    # Construimos la secuencia cronológica real de los 12 meses del ejercicio (ej. Oct 2025..Sep 2026 o Ene..Dic 2025)
+    mes_ini = fecha_ini_n.month
+    meses_orden = [((mes_ini - 1 + i) % 12) + 1 for i in range(12)]
+    mes_primero = meses_orden[0]
+    mes_ultimo = meses_orden[-1]
+    mes_anterior = {meses_orden[i]: meses_orden[i - 1] for i in range(1, 12)}
+    mes_etiqueta = {}
+    mes_anio = {}
+    for i, m_num in enumerate(meses_orden):
+        an_m = fecha_ini_n.year + ((mes_ini - 1 + i) // 12)
+        mes_anio[m_num] = an_m
+        mes_etiqueta[m_num] = f"{MESES_NOMBRE[m_num]} {an_m}" if es_partido else MESES_NOMBRE[m_num]
+    rango_ej_txt = f"{fecha_ini_n.strftime('%d/%m/%Y')} a {fecha_fin_n.strftime('%d/%m/%Y')}"
 
     # --- 3.2. Carga de Diario N-1 ---
     info_n1 = None
@@ -833,7 +1095,7 @@ def ejecutar_area_personal(
 
     avisos_lectura = []
 
-    # --- 3.3. Carga de Nóminas Mensuales y Anual ---
+    # --- 3.3. Carga de Nóminas Mensuales, Fichas Históricas y Resúmenes Anuales ---
     nom_mes = {}
     for b, n in archivos_dict.get("nominas_mensuales", []):
         m = _detectar_mes_nombre_archivo(n)
@@ -844,13 +1106,52 @@ def ejecutar_area_personal(
         except Exception as exc:
             avisos_lectura.append(("Nómina mensual no leída", n, str(exc)))
 
-    nom_anual = None
-    if archivos_dict.get("nomina_anual"):
-        b_an, n_an = archivos_dict["nomina_anual"]
+    # Fichas Históricas mensuales (.xlt/.xls/.xlsx con desglose por trabajador Ene-Dic)
+    fichas_procesadas = []
+    for b, n in archivos_dict.get("fichas_historicas", []):
         try:
-            nom_anual = _parsear_resumen_nomina_excel(b_an, n_an)
+            an_f, meses_f = _parsear_ficha_historica_excel(b, n)
+            if meses_f:
+                fichas_procesadas.append((n, an_f, len(meses_f)))
+                for m_f, datos_f in meses_f.items():
+                    # Solo rellenamos el mes si corresponde al año de ese mes en el ejercicio (evita solapes)
+                    if (an_f is None or mes_anio.get(m_f) == an_f) and m_f not in nom_mes:
+                        nom_mes[m_f] = datos_f
+        except Exception as exc:
+            avisos_lectura.append(("Ficha histórica mensual no leída", n, str(exc)))
+
+    # Resúmenes anuales (soporta 1 archivo en año natural o 2 archivos combinados en ejercicio partido)
+    lista_anuales_raw = list(archivos_dict.get("nominas_anuales") or [])
+    if archivos_dict.get("nomina_anual") and archivos_dict["nomina_anual"] not in lista_anuales_raw:
+        lista_anuales_raw.append(archivos_dict["nomina_anual"])
+
+    resumenes_anuales_ok = []
+    for b_an, n_an in lista_anuales_raw:
+        try:
+            resumenes_anuales_ok.append(_parsear_resumen_nomina_excel(b_an, n_an))
         except Exception as exc:
             avisos_lectura.append(("Resumen anual nóminas no leído", n_an, str(exc)))
+
+    nom_anual = None
+    if len(resumenes_anuales_ok) == 1:
+        nom_anual = resumenes_anuales_ok[0]
+    elif len(resumenes_anuales_ok) >= 2:
+        nom_anual = {
+            "archivo": " + ".join(r["archivo"] for r in resumenes_anuales_ok),
+            "hoja": resumenes_anuales_ok[0].get("hoja", ""),
+            "periodo": " + ".join(r["periodo"] for r in resumenes_anuales_ok if r.get("periodo")),
+            "fila_total": 0,
+            "bruto": round(sum(r["bruto"] for r in resumenes_anuales_ok), 2),
+            "ss_empresa": round(sum(r["ss_empresa"] for r in resumenes_anuales_ok), 2),
+            "ss_trabajador": round(sum(r["ss_trabajador"] for r in resumenes_anuales_ok), 2),
+            "ss_total": round(sum(r["ss_total"] for r in resumenes_anuales_ok), 2),
+            "irpf": round(sum(r["irpf"] for r in resumenes_anuales_ok), 2),
+            "liquido": round(sum(r["liquido"] for r in resumenes_anuales_ok), 2),
+            "embargo": round(sum(r["embargo"] for r in resumenes_anuales_ok), 2),
+            "anticipo": round(sum(r.get("anticipo", 0.0) for r in resumenes_anuales_ok), 2),
+            "indemniz": round(sum(r.get("indemniz", 0.0) for r in resumenes_anuales_ok), 2),
+            "especie": round(sum(r["especie"] for r in resumenes_anuales_ok), 2),
+        }
 
     # --- 3.4. Carga de Modelo 190 ---
     m190 = None
@@ -861,15 +1162,19 @@ def ejecutar_area_personal(
         except Exception as exc:
             avisos_lectura.append(("Modelo 190 no leído", n_190, str(exc)))
 
-    # --- 3.5. Carga de Modelos 111 ---
+    # --- 3.5. Carga de Modelos 111 (Mensuales o Trimestrales) ---
     m111_mes = {}
+    m111_trim = {}  # clave: numero trimestre 1..4
     for b, n in archivos_dict.get("modelos_111", []):
         try:
             info_111 = _parsear_modelo_111_pdf(b, n)
-            if info_111["mes"]:
+            if info_111.get("es_trimestral") and info_111.get("trimestre"):
+                m111_trim[info_111["trimestre"]] = info_111
+            elif info_111.get("mes"):
                 m111_mes[info_111["mes"]] = info_111
         except Exception as exc:
             avisos_lectura.append(("Modelo 111 no leído", n, str(exc)))
+    es_mod111_trimestral = bool(m111_trim) and not bool(m111_mes)
 
     # --- 3.6. Carga de RLCs ---
     rlc_mes = {}
@@ -918,6 +1223,7 @@ def ejecutar_area_personal(
     movs_640 = _movs_prefijo(("640",))
     movs_641 = _movs_prefijo(("641",))
     movs_642 = _movs_prefijo(("642",))
+    movs_649 = _movs_prefijo(("649",))
     movs_476_op = _movs_prefijo(("476",))
     movs_476_ap = [x for x in apuntes_n if x["cta"].startswith("476") and x["es_apertura"]]
     movs_465_op = _movs_prefijo(("465",))
@@ -928,27 +1234,35 @@ def ejecutar_area_personal(
     movs_4751_trab_op = [x for x in _movs_prefijo(("4751",)) if x["cta"] in ctas_4751_trab]
     movs_4751_trab_ap = [x for x in apuntes_n if x["cta"] in ctas_4751_trab and x["es_apertura"]]
 
-    # Agrupaciones mensuales para P01 (640, 641, 642)
+    # Agrupaciones mensuales para P01 y P02 (640, 641, 642, 649)
     cta640_mes = defaultdict(float)
     cta641_mes = defaultdict(float)
     cta642_mes = defaultdict(float)
+    cta649_mes = defaultdict(float)
     as640_mes = defaultdict(list)
     as642_mes = defaultdict(list)
 
     for x in movs_640:
         cta640_mes[x["mes"]] = round(cta640_mes[x["mes"]] + x["neto"], 2)
-        as640_mes[x["mes"]].append(str(x["asiento"]))
+        as_s = str(x["asiento"])
+        if as_s not in as640_mes[x["mes"]]:
+            as640_mes[x["mes"]].append(as_s)
     for x in movs_641:
         cta641_mes[x["mes"]] = round(cta641_mes[x["mes"]] + x["neto"], 2)
     for x in movs_642:
         cta642_mes[x["mes"]] = round(cta642_mes[x["mes"]] + x["neto"], 2)
-        as642_mes[x["mes"]].append(str(x["asiento"]))
+        as_s = str(x["asiento"])
+        if as_s not in as642_mes[x["mes"]]:
+            as642_mes[x["mes"]].append(as_s)
+    for x in movs_649:
+        cta649_mes[x["mes"]] = round(cta649_mes[x["mes"]] + x["neto"], 2)
 
     tot_640_n = round(sum(cta640_mes.values()), 2)
     tot_641_n = round(sum(cta641_mes.values()), 2)
     tot_642_n = round(sum(cta642_mes.values()), 2)
+    tot_649_n = round(sum(cta649_mes.values()), 2)
 
-    # --- P03: 476 Seguridad Social (generación en mes M, cancelación en mes M+1) ---
+    # --- P03: 476 Seguridad Social (generación en mes M, cancelación en mes M+1 del ejercicio) ---
     ss476_gen_mes = defaultdict(float)
     ss476_gen_as = defaultdict(list)
     ss476_pag_mes = defaultdict(float)
@@ -958,19 +1272,21 @@ def ejecutar_area_personal(
 
     saldo_ap_476 = round(sum(x["haber"] - x["debe"] for x in movs_476_ap), 2)
     pago_ap_476 = 0.0
-    pago_ap_476_ref = ""
+    pago_ap_476_refs = []
 
     for x in movs_476_op:
         if x["haber"] > 0:
             ss476_gen_mes[x["mes"]] = round(ss476_gen_mes[x["mes"]] + x["haber"], 2)
-            ss476_gen_as[x["mes"]].append(str(x["asiento"]))
+            as_s = str(x["asiento"])
+            if as_s not in ss476_gen_as[x["mes"]]:
+                ss476_gen_as[x["mes"]].append(as_s)
         if x["debe"] > 0:
-            # La SS del mes M se paga en el mes M+1 (el cargo de enero cancela el saldo de apertura de dic N-1)
-            if x["mes"] == 1:
+            # El pago del primer mes del ejercicio cancela el saldo de apertura del último mes de N-1
+            if x["mes"] == mes_primero:
                 pago_ap_476 = round(pago_ap_476 + x["debe"], 2)
-                pago_ap_476_ref = f"{x['fecha'].strftime('%d/%m/%Y') if x['fecha'] else ''} (As. {x['asiento']})"
+                pago_ap_476_refs.append(f"{x['fecha'].strftime('%d/%m/%Y') if x['fecha'] else ''} (As. {x['asiento']})")
             else:
-                mes_dev = x["mes"] - 1
+                mes_dev = mes_anterior.get(x["mes"], x["mes"])
                 ss476_pag_mes[mes_dev] = round(ss476_pag_mes[mes_dev] + x["debe"], 2)
                 if x["fecha"]:
                     fstr = x["fecha"].strftime("%d/%m/%Y")
@@ -981,15 +1297,14 @@ def ejecutar_area_personal(
                     ss476_pag_as[mes_dev].append(as_s)
                 if "BONIFIC" in x["desc"].upper():
                     ss476_pag_notas[mes_dev].append(f"Incluye bonificación formación ({_fmt_eur(x['debe'])}, As. {x['asiento']})")
+    pago_ap_476_ref = ", ".join(pago_ap_476_refs[:3])
 
-    # --- P04: 465 Remuneraciones pendientes de pago (46500001 nóminas y 46500002 embargos) ---
-    # Identificamos subcuentas de nóminas vs embargos dentro de 465
+    # --- P04: 465 Remuneraciones pendientes de pago (nóminas y embargos) ---
     ctas_465_embargo = {
         x["cta"] for x in movs_465_op if "embargo" in x["nom"].lower()
     }
     ctas_465_nomina = {x["cta"] for x in movs_465_op if x["cta"] not in ctas_465_embargo}
 
-    # Agrupamos generación mensual (Haber) y asignamos cada pago (Debe) a su mes de devengo
     p465_hab_nom = defaultdict(float)
     p465_hab_emb = defaultdict(float)
     p465_hab_as = defaultdict(list)
@@ -1000,13 +1315,11 @@ def ejecutar_area_personal(
     p465_pag_count = defaultdict(int)
     p465_devol_notas = defaultdict(list)
 
-    # También detectamos si en los asientos de nómina de cada mes interviene la cuenta 460 (Anticipos)
     asientos_nomina_mes = defaultdict(set)
     for x in movs_465_op:
         if x["haber"] > 0:
-            # Si es una devolución bancaria (ej. "DEVL. CAIXA"), la anotamos aparte y restamos de pagos del mes anterior
             if "devl" in x["desc"].lower() or "devol" in x["desc"].lower():
-                mes_dest = max(1, x["mes"] - 1) if x["fecha"] and x["fecha"].day <= 10 else x["mes"]
+                mes_dest = mes_anterior.get(x["mes"], x["mes"]) if (x["fecha"] and x["fecha"].day <= 10 and x["mes"] != mes_primero) else x["mes"]
                 p465_pag_nom[mes_dest] = round(p465_pag_nom[mes_dest] - x["haber"], 2)
                 p465_devol_notas[mes_dest].append(f"Devolución bancaria {_fmt_eur(x['haber'])} (As. {x['asiento']})")
                 continue
@@ -1019,36 +1332,30 @@ def ejecutar_area_personal(
             if as_s not in p465_hab_as[x["mes"]]:
                 p465_hab_as[x["mes"]].append(as_s)
 
-    # Anticipos 460 en asientos de nómina por mes (explica diferencias 465 vs Líquido nóminas)
     anticipos_460_mes = defaultdict(float)
     for x in apuntes_n:
         if x["cta"].startswith("460") and not x["es_apertura"] and not _es_asiento_cierre_o_reg(x, cierre_ids_n):
             if x["asiento"] in asientos_nomina_mes[x["mes"]]:
                 anticipos_460_mes[x["mes"]] = round(anticipos_460_mes[x["mes"]] + (x["debe"] - x["haber"]), 2)
 
-    # Asignación inteligente de pagos (Debe) de 465 al mes de devengo correspondiente
     for x in movs_465_op:
         if x["debe"] == 0:
             continue
         mes_pago = x["mes"]
         dia_pago = x["fecha"].day if x["fecha"] else 15
         mes_txt = _detectar_mes_en_texto(x["desc"])
+        m_prev = mes_anterior.get(mes_pago)
 
         if x["cta"] in ctas_465_embargo:
-            # Los embargos de fin de mes suelen pagarse al juzgado/AEAT los primeros 15 días del mes siguiente
-            if dia_pago <= 15 and mes_pago > 1:
-                mes_dest = mes_pago - 1
-            else:
-                mes_dest = mes_pago
+            mes_dest = m_prev if (dia_pago <= 15 and m_prev is not None) else mes_pago
             p465_pag_emb[mes_dest] = round(p465_pag_emb[mes_dest] + x["debe"], 2)
         else:
-            # Pagos de nóminas: priorizamos el mes indicado en la descripción si es el actual o el anterior
-            if mes_txt in (mes_pago, mes_pago - 1):
+            if mes_txt in (mes_pago, m_prev):
                 mes_dest = mes_txt
-            elif dia_pago <= 10 and mes_pago > 1 and any(k in x["desc"].lower() for k in ("dif", "noviembre", "agosto", "junio", "06", "agt")):
-                mes_dest = mes_pago - 1
-            elif dia_pago <= 5 and mes_pago > 1 and "finiqu" not in x["desc"].lower() and "extra" not in x["desc"].lower():
-                mes_dest = mes_pago - 1
+            elif dia_pago <= 10 and m_prev is not None and any(k in x["desc"].lower() for k in ("dif", "noviembre", "agosto", "junio", "06", "agt")):
+                mes_dest = m_prev
+            elif dia_pago <= 5 and m_prev is not None and "finiqu" not in x["desc"].lower() and "extra" not in x["desc"].lower():
+                mes_dest = m_prev
             else:
                 mes_dest = mes_pago
             p465_pag_nom[mes_dest] = round(p465_pag_nom[mes_dest] + x["debe"], 2)
@@ -1062,7 +1369,6 @@ def ejecutar_area_personal(
         if as_s not in p465_pag_as[mes_dest]:
             p465_pag_as[mes_dest].append(as_s)
 
-    # Saldo real pendiente en 465 al 31/12 (excluyendo cierre)
     saldo_fin_465_nom = round(
         sum(x["haber"] - x["debe"] for x in (movs_465_ap + movs_465_op) if x["cta"] in ctas_465_nomina), 2
     )
@@ -1070,28 +1376,33 @@ def ejecutar_area_personal(
         sum(x["haber"] - x["debe"] for x in (movs_465_ap + movs_465_op) if x["cta"] in ctas_465_embargo), 2
     )
 
-    # --- P05: 4751 Retenciones IRPF trabajadores ---
+    # --- P05: 4751 Retenciones IRPF trabajadores (mensual y trimestral) ---
     irpf4751_gen_mes = defaultdict(float)
     irpf4751_gen_as = defaultdict(list)
     irpf4751_pag_mes = defaultdict(float)
     irpf4751_pag_fechas = defaultdict(list)
     irpf4751_pag_as = defaultdict(list)
+    irpf4751_pag_trim = defaultdict(float)
+    irpf4751_pag_trim_fechas = defaultdict(list)
+    irpf4751_pag_trim_as = defaultdict(list)
 
     saldo_ap_4751 = round(sum(x["haber"] - x["debe"] for x in movs_4751_trab_ap), 2)
     pago_ap_4751 = 0.0
-    pago_ap_4751_ref = ""
+    pago_ap_4751_refs = []
+
+    # Mapa mes de pago trimestral (Ene->4T, Abr->1T, Jul->2T, Oct->3T)
+    mes_pago_a_trim = {1: 4, 4: 1, 7: 2, 10: 3}
 
     for x in movs_4751_trab_op:
         if x["haber"] > 0:
             irpf4751_gen_mes[x["mes"]] = round(irpf4751_gen_mes[x["mes"]] + x["haber"], 2)
             irpf4751_gen_as[x["mes"]].append(str(x["asiento"]))
         if x["debe"] > 0:
-            # El Mod. 111 del mes M se ingresa antes del día 20 del mes M+1 (en enero se paga dic N-1)
-            if x["mes"] == 1:
+            if x["mes"] == mes_primero:
                 pago_ap_4751 = round(pago_ap_4751 + x["debe"], 2)
-                pago_ap_4751_ref = f"{x['fecha'].strftime('%d/%m/%Y') if x['fecha'] else ''} (As. {x['asiento']})"
+                pago_ap_4751_refs.append(f"{x['fecha'].strftime('%d/%m/%Y') if x['fecha'] else ''} (As. {x['asiento']})")
             else:
-                mes_dev = x["mes"] - 1
+                mes_dev = mes_anterior.get(x["mes"], x["mes"])
                 irpf4751_pag_mes[mes_dev] = round(irpf4751_pag_mes[mes_dev] + x["debe"], 2)
                 if x["fecha"]:
                     fstr = x["fecha"].strftime("%d/%m/%Y")
@@ -1100,6 +1411,19 @@ def ejecutar_area_personal(
                 as_s = str(x["asiento"])
                 if as_s not in irpf4751_pag_as[mes_dev]:
                     irpf4751_pag_as[mes_dev].append(as_s)
+
+                # Asignación trimestral (si el pago cae en Ene/Abr/Jul/Oct, corresponde al trimestre recién cerrado)
+                tr_dest = mes_pago_a_trim.get(x["mes"])
+                if tr_dest is None:
+                    tr_dest = ((mes_dev - 1) // 3) + 1
+                irpf4751_pag_trim[tr_dest] = round(irpf4751_pag_trim[tr_dest] + x["debe"], 2)
+                if x["fecha"]:
+                    fstr = x["fecha"].strftime("%d/%m/%Y")
+                    if fstr not in irpf4751_pag_trim_fechas[tr_dest]:
+                        irpf4751_pag_trim_fechas[tr_dest].append(fstr)
+                if as_s not in irpf4751_pag_trim_as[tr_dest]:
+                    irpf4751_pag_trim_as[tr_dest].append(as_s)
+    pago_ap_4751_ref = ", ".join(pago_ap_4751_refs[:3])
 
     # ==========================================================================
     # 4. GENERACIÓN DEL LIBRO EXCEL CON FORMATO CORPORATIVO SEVIAI / VERUM
@@ -1184,7 +1508,7 @@ def ejecutar_area_personal(
     ws_p01 = wb.create_sheet(title="P01. Nóminas-Contab-M190")
     _banner(
         ws_p01,
-        f"P01 · CONCILIACIÓN GLOBAL DE NÓMINAS, CONTABILIDAD (640 / 642) Y MODELO 190 — {cliente.upper()} ({anio_n})",
+        f"P01 · CONCILIACIÓN GLOBAL DE NÓMINAS, CONTABILIDAD (640 / 642) Y MODELO 190 — {cliente.upper()} ({rango_ej_txt})",
         "Criterio uniforme Verum: Diferencia = Contabilidad o Declaración − Resumen de Nóminas | Dif. % = Diferencia / Resumen de Nóminas | Sin tolerancias ni materialidad.",
         11,
     )
@@ -1197,8 +1521,8 @@ def ejecutar_area_personal(
         "Info: Cuenta 641 Finiquitos (€)", "Dif. neta (640+641) − Nóminas (€)", "Asientos 640", "Estado cuadre 640",
     ])
 
-    for m in range(1, 13):
-        r = 5 + m
+    for pos_i, m in enumerate(meses_orden, start=1):
+        r = 5 + pos_i
         bruto_m = nom_mes[m]["bruto"] if m in nom_mes else 0.0
         c640_m = cta640_mes.get(m, 0.0)
         c641_m = cta641_mes.get(m, 0.0)
@@ -1209,14 +1533,14 @@ def ejecutar_area_personal(
         )
 
         vals = [
-            MESES_NOMBRE[m], bruto_m, c640_m, f"=C{r}-B{r}", f"=IF(B{r}=0,0,D{r}/B{r})",
+            mes_etiqueta[m], bruto_m, c640_m, f"=C{r}-B{r}", f"=IF(B{r}=0,0,D{r}/B{r})",
             c641_m, f"=(C{r}+F{r})-B{r}", ", ".join(as640_mes.get(m, [])) or "-", estado_m,
         ]
         for ci, v in enumerate(vals, start=1):
             c = ws_p01.cell(row=r, column=ci, value=v)
             c.border = borde
             c.font = f_norm
-            if m % 2 == 0:
+            if pos_i % 2 == 0:
                 c.fill = fill_marfil
             if ci in (2, 3, 4, 6, 7):
                 c.number_format = fmt_eur
@@ -1228,13 +1552,15 @@ def ejecutar_area_personal(
 
     # Fila total P01-A (fila 18)
     r_tot_a = 18
-    tot_bruto_mens = round(sum(nom_mes[m]["bruto"] for m in range(1, 13) if m in nom_mes), 2)
-    dif_640_anual = round(tot_640_n - tot_bruto_mens, 2)
-    dif_640_641_anual = round((tot_640_n + tot_641_n) - tot_bruto_mens, 2)
+    tot_bruto_mens = round(sum(nom_mes[m]["bruto"] for m in meses_orden if m in nom_mes), 2)
+    bruto_anual_ref = nom_anual["bruto"] if nom_anual else tot_bruto_mens
+    dif_640_anual = round(tot_640_n - bruto_anual_ref, 2)
+    dif_640_mens = round(tot_640_n - tot_bruto_mens, 2)
+    dif_640_641_anual = round((tot_640_n + tot_641_n) - bruto_anual_ref, 2)
     vals_tot_a = [
         "▸ TOTAL ANUAL (SUMA 12 MESES)", "=SUM(B6:B17)", "=SUM(C6:C17)", "=C18-B18",
         "=IF(B18=0,0,D18/B18)", "=SUM(F6:F17)", "=(C18+F18)-B18", f"{len(movs_640)} apuntes 640",
-        "Cuadra (0,00 €)" if abs(dif_640_anual) < 0.005 else "Con diferencia",
+        "Cuadra (0,00 €)" if abs(dif_640_mens) < 0.005 else "Con diferencia",
     ]
     for ci, v in enumerate(vals_tot_a, start=1):
         c = ws_p01.cell(row=r_tot_a, column=ci, value=v)
@@ -1254,8 +1580,8 @@ def ejecutar_area_personal(
         "Diferencia (%)", "Asientos 642", "Observación de trazabilidad", "Estado cuadre 642",
     ])
 
-    for m in range(1, 13):
-        r = 21 + m
+    for pos_i, m in enumerate(meses_orden, start=1):
+        r = 21 + pos_i
         ss_m = nom_mes[m]["ss_empresa"] if m in nom_mes else 0.0
         c642_m = cta642_mes.get(m, 0.0)
         dif_m = round(c642_m - ss_m, 2)
@@ -1266,7 +1592,7 @@ def ejecutar_area_personal(
             obs = f"Revisar asientos {', '.join(as642_mes.get(m, []))} vs {nom_mes[m]['archivo'] if m in nom_mes else ''}"
 
         vals = [
-            MESES_NOMBRE[m], ss_m, c642_m, f"=C{r}-B{r}", f"=IF(B{r}=0,0,D{r}/B{r})",
+            mes_etiqueta[m], ss_m, c642_m, f"=C{r}-B{r}", f"=IF(B{r}=0,0,D{r}/B{r})",
             ", ".join(as642_mes.get(m, [])) or "-", obs,
             "Cuadra (0,00 €)" if abs(dif_m) < 0.005 else "Con diferencia",
         ]
@@ -1274,7 +1600,7 @@ def ejecutar_area_personal(
             c = ws_p01.cell(row=r, column=ci, value=v)
             c.border = borde
             c.font = f_norm
-            if m % 2 == 0:
+            if pos_i % 2 == 0:
                 c.fill = fill_marfil
             if ci in (2, 3, 4):
                 c.number_format = fmt_eur
@@ -1285,12 +1611,14 @@ def ejecutar_area_personal(
                 c.fill = fill_ok if abs(dif_m) < 0.005 else fill_diff
 
     r_tot_b = 34
-    tot_ss_emp_mens = round(sum(nom_mes[m]["ss_empresa"] for m in range(1, 13) if m in nom_mes), 2)
-    dif_642_anual = round(tot_642_n - tot_ss_emp_mens, 2)
+    tot_ss_emp_mens = round(sum(nom_mes[m]["ss_empresa"] for m in meses_orden if m in nom_mes), 2)
+    ss_emp_anual_ref = nom_anual["ss_empresa"] if nom_anual else tot_ss_emp_mens
+    dif_642_anual = round(tot_642_n - ss_emp_anual_ref, 2)
+    dif_642_mens = round(tot_642_n - tot_ss_emp_mens, 2)
     vals_tot_b = [
         "▸ TOTAL ANUAL (SUMA 12 MESES)", "=SUM(B22:B33)", "=SUM(C22:C33)", "=C34-B34",
         "=IF(B34=0,0,D34/B34)", f"{len(movs_642)} apuntes 642",
-        "Excluido asiento de cierre/regularización", "Cuadra (0,00 €)" if abs(dif_642_anual) < 0.005 else "Con diferencia",
+        "Excluido asiento de cierre/regularización", "Cuadra (0,00 €)" if abs(dif_642_mens) < 0.005 else "Con diferencia",
     ]
     for ci, v in enumerate(vals_tot_b, start=1):
         c = ws_p01.cell(row=r_tot_b, column=ci, value=v)
@@ -1310,36 +1638,40 @@ def ejecutar_area_personal(
         "Diferencia (€)", "Diferencia (%)", "Fuente / Referencia documental", "Estado",
     ])
 
-    bruto_anual_ref = nom_anual["bruto"] if nom_anual else tot_bruto_mens
-    ss_emp_anual_ref = nom_anual["ss_empresa"] if nom_anual else tot_ss_emp_mens
     irpf_anual_nom = nom_anual["irpf"] if nom_anual else irpf_anual_ref
     m190_trab_perc = m190["trabajo_perc"] if m190 else None
     m190_trab_ret = m190["trabajo_ret"] if m190 else None
+    m190_no_aplica = (m190 is None and es_partido)
 
     filas_anual = [
-        ("Control interno: Suma 12 nóminas mensuales vs Resumen Anual (Devengado)", bruto_anual_ref, tot_bruto_mens,
-         f"{nom_anual['archivo'] if nom_anual else 'N/A'} vs 12 mensuales"),
-        ("Control interno: Suma 12 nóminas mensuales vs Resumen Anual (SS Empresa)", ss_emp_anual_ref, tot_ss_emp_mens,
-         f"{nom_anual['archivo'] if nom_anual else 'N/A'} vs 12 mensuales"),
-        ("Devengado Resumen Anual vs Cuenta 640 (Sueldos y Salarios)", bruto_anual_ref, tot_640_n,
+        ("Control interno: Suma 12 nóminas mensuales vs Resumen Anual (Devengado)", bruto_anual_ref, "=B18", tot_bruto_mens,
+         f"{nom_anual['archivo'] if nom_anual else 'N/A'} vs mensuales/fichas"),
+        ("Control interno: Suma 12 nóminas mensuales vs Resumen Anual (SS Empresa)", ss_emp_anual_ref, "=B34", tot_ss_emp_mens,
+         f"{nom_anual['archivo'] if nom_anual else 'N/A'} vs mensuales/fichas"),
+        ("Devengado Resumen Anual vs Cuenta 640 (Sueldos y Salarios)", bruto_anual_ref, "=C18", tot_640_n,
          f"Diario {anio_n} cta 640 (nota: 641 finiquitos = {_fmt_eur(tot_641_n)})"),
-        ("SS Empresa Resumen Anual vs Cuenta 642 (SS a cargo empresa)", ss_emp_anual_ref, tot_642_n,
+        ("SS Empresa Resumen Anual vs Cuenta 642 (SS a cargo empresa)", ss_emp_anual_ref, "=C34", tot_642_n,
          f"Diario {anio_n} cta 642"),
-        ("Devengado Resumen Anual vs Modelo 190 — Rendimientos del Trabajo (Claves A+E+L)", bruto_anual_ref, m190_trab_perc,
-         f"{m190['archivo']} (Just. {m190['justificante']})" if m190 else "Pendiente Modelo 190"),
-        ("Control adicional: IRPF Resumen Anual vs Modelo 190 — Retenciones Trabajo (Claves A+E+L)", irpf_anual_nom, m190_trab_ret,
-         f"{m190['archivo']} (solo claves A+E+L, excl. G y H)" if m190 else "Pendiente Modelo 190"),
+        ("Devengado Resumen Anual vs Modelo 190 — Rendimientos del Trabajo (Claves A+E+L)", bruto_anual_ref, m190_trab_perc, m190_trab_perc,
+         f"{m190['archivo']} (Just. {m190['justificante']})" if m190 else ("N/A — ejercicio partido no coincide con año natural (01/01–31/12)" if m190_no_aplica else "Pendiente Modelo 190")),
+        ("Control adicional: IRPF Resumen Anual vs Modelo 190 — Retenciones Trabajo (Claves A+E+L)", irpf_anual_nom, m190_trab_ret, m190_trab_ret,
+         f"{m190['archivo']} (solo claves A+E+L, excl. G y H)" if m190 else ("N/A — ejercicio partido no coincide con año natural (01/01–31/12)" if m190_no_aplica else "Pendiente Modelo 190")),
     ]
 
-    for idx_f, (desc_c, val_nom, val_comp, ref_c) in enumerate(filas_anual, start=38):
+    for idx_f, (desc_c, val_nom, val_cell_c, val_comp_num, ref_c) in enumerate(filas_anual, start=38):
         ws_p01.cell(row=idx_f, column=1, value=desc_c).font = f_norm
         ws_p01.cell(row=idx_f, column=2, value=val_nom).number_format = fmt_eur
-        if val_comp is not None:
-            ws_p01.cell(row=idx_f, column=3, value=val_comp).number_format = fmt_eur
+        if val_comp_num is not None:
+            ws_p01.cell(row=idx_f, column=3, value=val_cell_c).number_format = fmt_eur
             ws_p01.cell(row=idx_f, column=4, value=f"=C{idx_f}-B{idx_f}").number_format = fmt_eur
             ws_p01.cell(row=idx_f, column=5, value=f"=IF(B{idx_f}=0,0,D{idx_f}/B{idx_f})").number_format = fmt_pct
-            dif_v = round(val_comp - val_nom, 2)
+            dif_v = round(val_comp_num - val_nom, 2)
             est = "Cuadra (0,00 €)" if abs(dif_v) < 0.005 else "Con diferencia"
+        elif m190_no_aplica and "Modelo 190" in desc_c:
+            ws_p01.cell(row=idx_f, column=3, value="N/A")
+            ws_p01.cell(row=idx_f, column=4, value="N/A")
+            ws_p01.cell(row=idx_f, column=5, value="N/A")
+            est = "N/A (ejercicio partido)"
         else:
             ws_p01.cell(row=idx_f, column=3, value="Pendiente")
             ws_p01.cell(row=idx_f, column=4, value="Pendiente")
@@ -1353,6 +1685,8 @@ def ejecutar_area_personal(
             c_est.font, c_est.fill = f_ok, fill_ok
         elif est == "Con diferencia":
             c_est.font, c_est.fill = f_diff, fill_diff
+        elif est.startswith("N/A"):
+            c_est.font, c_est.fill = f_na, fill_na
         else:
             c_est.font, c_est.fill = f_pend, fill_pend
 
@@ -1379,7 +1713,6 @@ def ejecutar_area_personal(
                     c.fill = fill_ok if cl in ("A", "E", "L") else fill_gris
             r_m190 += 1
 
-        # Fila suma interior y comparación con Casillas 02 y 03
         ws_p01.cell(row=r_m190, column=1, value="▸ TOTAL HOJAS INTERIORES").font = f_bold
         ws_p01.cell(row=r_m190, column=4, value=f"=SUM(D48:D{r_m190-1})").font = f_bold
         for ci, col_l in [(5, "E"), (6, "F"), (7, "G"), (8, "H"), (9, "I")]:
@@ -1394,124 +1727,191 @@ def ejecutar_area_personal(
     _auto_ancho(ws_p01, {"A": 44, "B": 20, "C": 20, "D": 22, "E": 15, "F": 28, "G": 24, "H": 22, "I": 28, "J": 32})
 
     # ==========================================================================
-    # PESTAÑA 2: P02. Coste Medio y Convenio
+    # PESTAÑA 2: P02. Recálculo SyS (HOJA MODELO OFICIAL VERUM — AR Sueldos y Salarios)
     # ==========================================================================
-    ws_p02 = wb.create_sheet(title="P02. Coste Medio y Convenio")
-    _banner(
-        ws_p02,
-        f"P02 · EVOLUCIÓN DEL COSTE MEDIO POR EMPLEADO Y CONVENIO COLECTIVO — {cliente.upper()} ({anio_n1} vs {anio_n})",
-        "Sueldo medio = Cuenta 640 / Plantilla media | Coste laboral medio = (640 + 642) / Plantilla media | Contraste objetivo en puntos porcentuales sin conclusión de razonabilidad.",
-        7,
-    )
+    ws_p02 = wb.create_sheet(title="P02. Recálculo SyS")
+    ws_p02.views.sheetView[0].showGridLines = True
 
-    ws_p02["A4"] = "1. COMPARATIVA INTERANUAL DEL SUELDO MEDIO Y COSTE LABORAL MEDIO POR EMPLEADO"
-    ws_p02["A4"].font = f_sec
-    _estilo_hdr(ws_p02, 5, [
-        "Concepto / Indicador", f"Ejercicio {anio_n1} (N-1)", f"Ejercicio {anio_n} (N)",
-        "Variación absoluta", "Variación (%)", "Fórmula / Fuente",
-    ])
-
-    s640_n1 = info_n1["cta_640"] if info_n1 else None
-    s642_n1 = info_n1["cta_642"] if info_n1 else None
+    s640_n1 = info_n1["cta_640"] if info_n1 else 0.0
+    s641_n1 = info_n1["cta_641"] if info_n1 else 0.0
+    s642_n1 = info_n1["cta_642"] if info_n1 else 0.0
+    s649_n1 = info_n1.get("cta_649", 0.0) if info_n1 else 0.0
+    fecha_fin_n1 = info_n1["fecha_cierre"] if (info_n1 and info_n1.get("fecha_cierre")) else datetime.date(anio_n1, fecha_fin_n.month, min(fecha_fin_n.day, 28 if fecha_fin_n.month == 2 else fecha_fin_n.day))
     pm_n1 = pm_por_anio[anio_n1]["plantilla_media"] if anio_n1 in pm_por_anio else None
     pm_n = pm_por_anio[anio_n]["plantilla_media"] if anio_n in pm_por_anio else None
+    inc_conv_dec = (convenio["incremento_pct"] / 100.0) if (convenio and convenio["incremento_pct"] is not None) else None
 
-    filas_p02 = [
-        ("Cuenta 640 — Sueldos y Salarios (€)", s640_n1, tot_640_n, "=C6-B6", "=IF(B6=0,0,D6/B6)", fmt_eur,
-         f"N-1: {info_n1['asientos_ref'] if info_n1 else 'Pendiente'} | N: Diario {anio_n} (excl. cierre)"),
-        ("Cuenta 642 — Seguridad Social a cargo empresa (€)", s642_n1, tot_642_n, "=C7-B7", "=IF(B7=0,0,D7/B7)", fmt_eur,
-         f"N-1: {info_n1['asientos_ref'] if info_n1 else 'Pendiente'} | N: Diario {anio_n} (excl. cierre)"),
-        ("▸ Total gasto 640 + 642 (€)", "=B6+B7", "=C6+C7", "=C8-B8", "=IF(B8=0,0,D8/B8)", fmt_eur,
-         "Suma determinista 640 + 642"),
-        ("Número medio de empleados (Plantilla Media TGSS)", pm_n1, pm_n, "=C9-B9", "=IF(B9=0,0,D9/B9)", fmt_num,
-         f"N-1: {pm_por_anio[anio_n1]['archivo'] if anio_n1 in pm_por_anio else 'Pendiente'} | N: {pm_por_anio[anio_n]['archivo'] if anio_n in pm_por_anio else 'Pendiente'}"),
-        ("▸ SUELDO MEDIO POR EMPLEADO (640 / Plantilla Media) (€/emp.)", "=IF(B9=0,0,B6/B9)", "=IF(C9=0,0,C6/C9)", "=C10-B10", "=IF(B10=0,0,D10/B10)", fmt_eur,
-         "Fórmula especificación P02 paso 2"),
-        ("▸ COSTE LABORAL MEDIO POR EMPLEADO ((640+642) / Plantilla) (€/emp.)", "=IF(B9=0,0,B8/B9)", "=IF(C9=0,0,C8/C9)", "=C11-B11", "=IF(B11=0,0,D11/B11)", fmt_eur,
-         "Fórmula especificación P02 paso 3"),
-    ]
-
-    for idx_r, (lbl, v1, v2, f_dif, f_pct, nfmt, fnt_txt) in enumerate(filas_p02, start=6):
-        es_dest = lbl.startswith("▸")
-        ws_p02.cell(row=idx_r, column=1, value=lbl).font = f_bold if es_dest else f_norm
-        ws_p02.cell(row=idx_r, column=2, value=v1 if v1 is not None else "Pendiente").number_format = nfmt
-        ws_p02.cell(row=idx_r, column=3, value=v2 if v2 is not None else "Pendiente").number_format = nfmt
-        ws_p02.cell(row=idx_r, column=4, value=f_dif if (v1 is not None and v2 is not None) else "Pendiente").number_format = nfmt
-        ws_p02.cell(row=idx_r, column=5, value=f_pct if (v1 is not None and v2 is not None) else "Pendiente").number_format = fmt_pct
-        ws_p02.cell(row=idx_r, column=6, value=fnt_txt).font = f_nota
-        for ci in range(1, 7):
-            c = ws_p02.cell(row=idx_r, column=ci)
-            c.border = borde_tot if es_dest else borde
-            if es_dest:
-                c.fill = fill_marfil
-                if ci in (2, 3, 4, 5):
-                    c.font = f_bold
-
-    # Cálculo Python para resumen ejecutivo
+    # Cálculos Python de apoyo para resumen ejecutivo (todas las celdas Excel llevan fórmulas reales)
     sueldo_med_n1 = round(s640_n1 / pm_n1, 2) if (s640_n1 and pm_n1) else None
     sueldo_med_n = round(tot_640_n / pm_n, 2) if pm_n else None
     var_sueldo_pct = ((sueldo_med_n - sueldo_med_n1) / sueldo_med_n1) if (sueldo_med_n and sueldo_med_n1) else None
     coste_med_n1 = round((s640_n1 + s642_n1) / pm_n1, 2) if (s640_n1 is not None and s642_n1 is not None and pm_n1) else None
     coste_med_n = round((tot_640_n + tot_642_n) / pm_n, 2) if pm_n else None
-
-    # --- Tabla P02-B: Contraste con Convenio Colectivo ---
-    ws_p02["A13"] = "2. CONTRASTE DEL INCREMENTO REAL DEL SUELDO MEDIO CON EL CONVENIO COLECTIVO"
-    ws_p02["A13"].font = f_sec
-    _estilo_hdr(ws_p02, 14, [
-        "Indicador de contraste", "Valor", "Unidad", "Observación (sin juicio de materialidad)",
-    ])
-
-    inc_conv_dec = (convenio["incremento_pct"] / 100.0) if (convenio and convenio["incremento_pct"] is not None) else None
     dif_pp = round((var_sueldo_pct * 100.0) - convenio["incremento_pct"], 3) if (var_sueldo_pct is not None and convenio and convenio["incremento_pct"] is not None) else None
+    gasto_teorico_p02 = round(sueldo_med_n1 * (1.0 + inc_conv_dec) * pm_n, 2) if (sueldo_med_n1 and inc_conv_dec is not None and pm_n) else None
+    dif_recalculo_p02 = round(gasto_teorico_p02 - tot_640_n, 2) if gasto_teorico_p02 is not None else None
 
-    contraste_rows = [
-        ("Variación real del sueldo medio por empleado (N vs N-1)", "=E10", "%", "Calculado directamente desde Cuenta 640 y Plantilla Media TGSS."),
-        (f"Incremento salarial establecido en Convenio Colectivo ({anio_n})", inc_conv_dec if inc_conv_dec is not None else "Pendiente", "%",
-         convenio["articulo_tablas"] if convenio else "Pendiente aportar convenio colectivo."),
-        ("▸ Diferencia entre evolución real y convenio (en puntos porcentuales)", "=(B15-B16)*100" if inc_conv_dec is not None else "Pendiente", "p.p.",
-         "Dato meramente objetivo. La interpretación corresponde al auditor (nota: verificar impacto de atrasos de convenio 2024 contabilizados en feb. 2025)."),
+    # Cabecera idéntica a la hoja modelo 'AR Sueldos y Salarios.xlsx' de Verum
+    ws_p02["A1"] = cliente.upper()
+    ws_p02["A1"].font = Font(name="Calibri", size=12, bold=True, color="111827")
+    ws_p02["A3"] = fecha_fin_n
+    ws_p02["A3"].number_format = "dd/mm/yyyy"
+    ws_p02["A3"].font = f_bold
+
+    ws_p02.merge_cells("A5:H5")
+    ws_p02["A5"] = "Recálculo gasto personal"
+    ws_p02["A5"].font = f_titulo
+    ws_p02["A5"].fill = fill_rojo
+    ws_p02["A5"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws_p02.row_dimensions[5].height = 28
+
+    ws_p02["A7"] = "Objetivo:"
+    ws_p02["A7"].font = f_bold
+    ws_p02["B7"] = "Vº la razonabilidad de los gastos de personal durante el ejercicio"
+    ws_p02["B7"].font = f_norm
+    ws_p02["B8"] = "Analizar las variaciones significativas.-"
+    ws_p02["B8"].font = f_norm
+    ws_p02["A10"] = "Trabajo realizado:"
+    ws_p02["A10"].font = f_bold
+
+    ws_p02.merge_cells("C11:E11")
+    ws_p02["C11"] = "Saldo"
+    ws_p02["C11"].font = f_hdr
+    ws_p02["C11"].fill = fill_negro
+    ws_p02["C11"].alignment = Alignment(horizontal="center", vertical="center")
+    for ci in (3, 4, 5):
+        ws_p02.cell(11, ci).border = borde
+        ws_p02.cell(11, ci).fill = fill_negro
+
+    hdr_p02_map = {
+        2: "Descripción",
+        3: fecha_fin_n,
+        5: fecha_fin_n1,
+        7: "Dif - €",
+        8: "Dif - %",
+    }
+    ws_p02.row_dimensions[12].height = 24
+    for ci in range(2, 9):
+        c = ws_p02.cell(12, ci, value=hdr_p02_map.get(ci))
+        c.font = f_hdr
+        c.fill = fill_negro
+        c.border = borde
+        c.alignment = Alignment(horizontal="center", vertical="center")
+        if ci in (3, 5):
+            c.number_format = "dd/mm/yyyy"
+
+    # Filas 14, 15, 17, 19, 20, 22 exactamente en la misma disposición y con fórmulas reales
+    p02_tabla1 = [
+        (14, "640 Sueldos y salarios", tot_640_n, s640_n1 if info_n1 else None, "a", "=+C14-E14", "=IFERROR(G14/E14,0)", fmt_eur),
+        (15, "642 Seg Soc a cargo de la empresa", tot_642_n, s642_n1 if info_n1 else None, "a", "=+C15-E15", "=IFERROR(G15/E15,0)", fmt_eur),
+        (17, "% Seg. Social s/Sueldos y Salarios", "=IFERROR(C15/C14,0)", "=IFERROR(E15/E14,0)", None, None, None, "0.00%"),
+        (19, "641 Indemnizaciones", tot_641_n, s641_n1 if info_n1 else None, "a", "=+C19-E19", '=IFERROR(G19/E19," ")', fmt_eur),
+        (20, "649 Otros gastos sociales", tot_649_n, s649_n1 if info_n1 else None, "a", "=+C20-E20", '=IFERROR(G20/E20," ")', fmt_eur),
+        (22, "GASTOS DE PERSONAL", "=+C14+C15+C19+C20", "=+E14+E15+E19+E20", None, "=+C22-E22", "=IFERROR(G22/E22,0)", fmt_eur),
     ]
-    for idx_r, (lbl, val, uni, obs) in enumerate(contraste_rows, start=15):
-        es_dest = lbl.startswith("▸")
-        ws_p02.cell(row=idx_r, column=1, value=lbl).font = f_bold if es_dest else f_norm
-        c_v = ws_p02.cell(row=idx_r, column=2, value=val)
-        c_v.font = f_bold if es_dest else f_norm
-        if uni == "%" and val != "Pendiente":
-            c_v.number_format = fmt_pct
-        elif uni == "p.p." and val != "Pendiente":
-            c_v.number_format = fmt_pp
-        ws_p02.cell(row=idx_r, column=3, value=uni).alignment = Alignment(horizontal="center")
-        ws_p02.cell(row=idx_r, column=4, value=obs).font = f_nota
-        for ci in range(1, 5):
-            ws_p02.cell(row=idx_r, column=ci).border = borde_tot if es_dest else borde
-            if es_dest:
-                ws_p02.cell(row=idx_r, column=ci).fill = fill_diff
+    for r_idx, desc_p, val_c, val_e, marca_f, f_g, f_h, nfmt in p02_tabla1:
+        es_tot_p = r_idx == 22
+        es_pct_p = r_idx == 17
+        ws_p02.cell(r_idx, 2, value=desc_p).font = f_bold if (es_tot_p or es_pct_p) else f_norm
+        c_c = ws_p02.cell(r_idx, 3, value=val_c)
+        c_e = ws_p02.cell(r_idx, 5, value=val_e if val_e is not None else 0.0)
+        if marca_f:
+            c_f = ws_p02.cell(r_idx, 6, value=marca_f)
+            c_f.font = Font(name="Calibri", size=10, bold=True, color="DA1F26")
+            c_f.alignment = Alignment(horizontal="center")
+        c_g = ws_p02.cell(r_idx, 7, value=f_g)
+        c_h = ws_p02.cell(r_idx, 8, value=f_h)
+        for cell_num in (c_c, c_e, c_g):
+            if cell_num.value is not None:
+                cell_num.number_format = nfmt
+                cell_num.font = f_bold if (es_tot_p or es_pct_p) else f_norm
+        if c_h.value is not None:
+            c_h.number_format = "0.00%"
+            c_h.font = f_bold if es_tot_p else f_norm
+        for ci in range(2, 9):
+            cell_b = ws_p02.cell(r_idx, ci)
+            cell_b.border = borde_tot if es_tot_p else borde
+            if es_tot_p:
+                cell_b.fill = fill_marfil
+            elif es_pct_p:
+                cell_b.fill = fill_gris
 
-    # --- Tabla P02-C: Ficha de trazabilidad del Convenio Colectivo ---
-    ws_p02["A20"] = "3. TRAZABILIDAD DOCUMENTAL DEL CONVENIO COLECTIVO Y FUENTES DE P02"
-    ws_p02["A20"].font = f_sec
-    _estilo_hdr(ws_p02, 21, ["Campo de trazabilidad", "Valor verificado en documento fuente"])
+    # Bloque 2 (Filas 24–42): Recálculo Gastos de Personal (fórmulas idénticas a AR Sueldos y Salarios.xlsx)
+    ws_p02["B24"] = "Recálculo Gastos de Personal:"
+    ws_p02["B24"].font = f_sec
+    ws_p02["E24"] = anio_n
+    ws_p02["E24"].font = f_bold
+    ws_p02["E24"].alignment = Alignment(horizontal="center")
+
+    recalc_rows = [
+        (26, "Gto personal ej. Anterior", "=+E14", "a", fmt_eur, False),
+        (27, "Nº medio empleados ej. Anterior", pm_n1 if pm_n1 is not None else "Pendiente", "a", fmt_num, False),
+        (29, "Salario anual medio ej. Anterior", "=IFERROR(E26/E27,0)", None, fmt_eur, True),
+        (31, "Incremento salario", inc_conv_dec if inc_conv_dec is not None else 0.0,
+         f"Ok s/Convenio Colectivo ({convenio['articulo_tablas']})" if (convenio and inc_conv_dec is not None) else "Pendiente % convenio (introducir manual)", "0.00%", False),
+        (33, "Salario anual medio ej. Actual", "=+E29*(1+E31)", None, fmt_eur, True),
+        (35, "Nº medio empleados ej. Actual", pm_n if pm_n is not None else "Pendiente",
+         pm_por_anio[anio_n]["archivo"] if anio_n in pm_por_anio else "Pendiente plantilla media", fmt_num, False),
+        (37, "Gto personal teórico", "=IFERROR(E33*E35,0)", None, fmt_eur, True),
+        (39, "Gto personal ejercicio s/Cía.", "=+C14", None, fmt_eur, False),
+        (41, "Dif.", "=E37-E39", None, fmt_eur, True),
+        (42, "%", "=IFERROR(E41/E39,0)", None, "0.00%", True),
+    ]
+    for r_idx, lbl_d, val_e, nota_f, nfmt, es_dest in recalc_rows:
+        cd = ws_p02.cell(r_idx, 4, value=lbl_d)
+        cd.font = f_bold if es_dest else f_norm
+        cd.border = borde_tot if r_idx in (37, 41, 42) else borde
+        ce = ws_p02.cell(r_idx, 5, value=val_e)
+        ce.font = f_bold if es_dest else f_norm
+        ce.border = borde_tot if r_idx in (37, 41, 42) else borde
+        if val_e != "Pendiente":
+            ce.number_format = nfmt
+        else:
+            ce.font, ce.fill = f_pend, fill_pend
+        if es_dest:
+            cd.fill = fill_diff if r_idx in (41, 42) else fill_marfil
+            ce.fill = fill_diff if r_idx in (41, 42) else fill_marfil
+        if nota_f:
+            cf = ws_p02.cell(r_idx, 6, value=nota_f)
+            cf.font = Font(name="Calibri", size=10, bold=True, color="DA1F26") if nota_f == "a" else f_nota
+            if nota_f == "a":
+                cf.alignment = Alignment(horizontal="center")
+
+    ws_p02["A44"] = "a"
+    ws_p02["A44"].font = Font(name="Calibri", size=10, bold=True, color="DA1F26")
+    ws_p02["A44"].alignment = Alignment(horizontal="center")
+    ws_p02["B44"] = "Ok CCAA año anterior"
+    ws_p02["B44"].font = f_nota
+    ws_p02["A46"] = "Conclusión:"
+    ws_p02["A46"].font = f_bold
+
+    # Bloque 3 (Filas 49+): Trazabilidad documental compacta del Convenio y Plantillas Medias
+    ws_p02["B49"] = "TRAZABILIDAD DOCUMENTAL DE CONVENIO COLECTIVO Y FUENTES DE P02"
+    ws_p02["B49"].font = f_sec
+    _estilo_hdr(ws_p02, 50, ["", "Campo de trazabilidad", "Valor verificado en documento fuente", "", "", "", "", ""])
     traza_conv = [
         ("Denominación del convenio", convenio["denominacion"] if convenio else "No aportado"),
-        ("Código de convenio", convenio["codigo_convenio"] if convenio else "-"),
-        ("Ámbito de aplicación", convenio["ambito"] if convenio else "-"),
-        ("Vigencia temporal", convenio["vigencia"] if convenio else "-"),
-        ("Artículo / Tablas salariales utilizadas", convenio["articulo_tablas"] if convenio else "-"),
-        ("Publicación oficial y CVE", convenio["publicacion_oficial"] if convenio else "-"),
-        ("Fecha de publicación", convenio["fecha_publicacion"] if convenio else "-"),
-        ("Archivo fuente conservado", convenio["archivo"] if convenio else "-"),
+        ("Código y vigencia", f"{convenio['codigo_convenio']} | Vigencia: {convenio['vigencia']}" if convenio else "-"),
+        ("Artículo / Tablas salariales", convenio["articulo_tablas"] if convenio else "-"),
+        ("Publicación oficial / Archivo", f"{convenio['publicacion_oficial']} ({convenio['archivo']})" if convenio else "-"),
         ("Cláusula de revisión IPC", convenio["nota_ipc"] if convenio and convenio["nota_ipc"] else "No detectada"),
-        ("Nota técnica sobre Diario N-1", info_n1["metodo"] if info_n1 else "Diario N-1 no aportado"),
+        ("Plantilla Media N-1 / N",
+         f"N-1 ({anio_n1}): {pm_por_anio[anio_n1]['archivo']} ({pm_n1}) | N ({anio_n}): {pm_por_anio[anio_n]['archivo']} ({pm_n})"
+         if (anio_n1 in pm_por_anio and anio_n in pm_por_anio) else
+         f"N-1 ({anio_n1}): {pm_n1 or 'Pendiente'} | N ({anio_n}): {pm_n or 'Pendiente'}"),
+        ("Origen saldos Diario N-1", info_n1["metodo"] if info_n1 else "Diario N-1 no aportado"),
     ]
-    for idx_r, (k, v) in enumerate(traza_conv, start=22):
-        c1 = ws_p02.cell(row=idx_r, column=1, value=k)
-        c2 = ws_p02.cell(row=idx_r, column=2, value=v)
+    for idx_r, (k, v) in enumerate(traza_conv, start=51):
+        ws_p02.merge_cells(start_row=idx_r, start_column=3, end_row=idx_r, end_column=8)
+        c1 = ws_p02.cell(row=idx_r, column=2, value=k)
+        c2 = ws_p02.cell(row=idx_r, column=3, value=v)
         c1.font, c2.font = f_bold, f_norm
-        c1.border, c2.border = borde, borde
-        if idx_r % 2 == 0:
-            c1.fill, c2.fill = fill_marfil, fill_marfil
+        for ci in range(2, 9):
+            ws_p02.cell(idx_r, ci).border = borde
+            if idx_r % 2 == 0:
+                ws_p02.cell(idx_r, ci).fill = fill_marfil
 
-    _auto_ancho(ws_p02, {"A": 52, "B": 26, "C": 22, "D": 26, "E": 16, "F": 48})
+    _auto_ancho(ws_p02, {"A": 16, "B": 36, "C": 18, "D": 32, "E": 18, "F": 34, "G": 16, "H": 12})
 
     # ==========================================================================
     # PESTAÑA 3: P03. Seg. Social 476 y RLC
@@ -1519,8 +1919,8 @@ def ejecutar_area_personal(
     ws_p03 = wb.create_sheet(title="P03. Seg. Social 476 y RLC")
     _banner(
         ws_p03,
-        f"P03 · CONCILIACIÓN Y PAGO DE SEGURIDAD SOCIAL (NÓMINAS ↔ 476 ↔ RLC ↔ PAGO) — {cliente.upper()} ({anio_n})",
-        "Regla Verum: Diciembre cuadra Nóminas ↔ 476 ↔ RLC y el pago figura como 'N/A - pago ejercicio siguiente'. Los meses sin RLC aportado se marcan como 'Pendiente RLC'.",
+        f"P03 · CONCILIACIÓN Y PAGO DE SEGURIDAD SOCIAL (NÓMINAS ↔ 476 ↔ RLC ↔ PAGO) — {cliente.upper()} ({rango_ej_txt})",
+        f"Regla Verum: El último mes del ejercicio ({mes_etiqueta[mes_ultimo]}) cuadra Nóminas ↔ 476 ↔ RLC y su pago figura como 'N/A - pago ejercicio siguiente'. Los meses sin RLC se marcan 'Pendiente RLC'.",
         14,
     )
 
@@ -1533,10 +1933,10 @@ def ejecutar_area_personal(
         "Cancelación / Pago 476 (€)", "Dif. Pago − 476 (€)", "Fecha / Asiento Pago", "Estado / Observaciones",
     ])
 
-    # Fila 6: Saldo Apertura (dic N-1 pagado en enero N)
+    # Fila 6: Saldo Apertura (último mes N-1 pagado en primer mes N)
     dif_ap_476 = round(pago_ap_476 - saldo_ap_476, 2)
     vals_ap_476 = [
-        f"Saldo Apertura 01/01/{anio_n} (Dic. {anio_n1})", None, None, None,
+        f"Saldo Apertura {fecha_ini_n.strftime('%d/%m/%Y')} (cierre ej. ant.)", None, None, None,
         saldo_ap_476, None, None, "N/A (ej. anterior)", None, None,
         pago_ap_476, "=K6-E6", pago_ap_476_ref,
         "Cancelación saldo apertura OK" if abs(dif_ap_476) < 0.005 else f"Dif. cancelación apertura: {_fmt_eur(dif_ap_476)}",
@@ -1551,8 +1951,8 @@ def ejecutar_area_personal(
 
     p03_con_dif = 0
     p03_rlc_faltantes = 0
-    for m in range(1, 13):
-        r = 6 + m
+    for pos_i, m in enumerate(meses_orden, start=1):
+        r = 6 + pos_i
         ss_emp = nom_mes[m]["ss_empresa"] if m in nom_mes else 0.0
         ss_trab = nom_mes[m]["ss_trabajador"] if m in nom_mes else 0.0
         ss_tot = round(ss_emp + ss_trab, 2)
@@ -1565,9 +1965,9 @@ def ejecutar_area_personal(
             p03_rlc_faltantes += 1
         dif_rlc = round(rlc_imp - abono_476, 2) if rlc_imp is not None else None
 
-        es_dic = (m == 12)
-        pago_476 = None if es_dic else ss476_pag_mes.get(m, 0.0)
-        dif_pago = None if es_dic else round(pago_476 - abono_476, 2)
+        es_ultimo = (m == mes_ultimo)
+        pago_476 = None if es_ultimo else ss476_pag_mes.get(m, 0.0)
+        dif_pago = None if es_ultimo else round(pago_476 - abono_476, 2)
 
         if abs(dif_476) >= 0.005 or (dif_rlc is not None and abs(dif_rlc) >= 0.005) or (dif_pago is not None and abs(dif_pago) >= 0.005):
             p03_con_dif += 1
@@ -1581,25 +1981,25 @@ def ejecutar_area_personal(
             notas.append(f"Dif. RLC-476: {_fmt_eur(dif_rlc)}")
         if m in ss476_pag_notas:
             notas.extend(ss476_pag_notas[m])
-        if es_dic:
+        if es_ultimo:
             notas.append("N/A - pago ejercicio siguiente")
         elif abs(dif_pago) >= 0.005:
             notas.append(f"Dif. Pago-476: {_fmt_eur(dif_pago)}")
         if not notas:
             notas.append("Cuadra (0,00 €)")
 
-        ref_pago = "N/A - pago ejercicio siguiente" if es_dic else (
+        ref_pago = "N/A - pago ejercicio siguiente" if es_ultimo else (
             f"{', '.join(ss476_pag_fechas.get(m, []))} (As. {', '.join(ss476_pag_as.get(m, []))})"
         )
 
         row_vals = [
-            MESES_NOMBRE[m], ss_emp, ss_trab, f"=B{r}+C{r}",
+            mes_etiqueta[m], ss_emp, ss_trab, f"=B{r}+C{r}",
             abono_476, f"=E{r}-D{r}", f"=IF(D{r}=0,0,F{r}/D{r})",
             rlc_imp if rlc_imp is not None else "Pendiente RLC",
             f"=H{r}-E{r}" if rlc_imp is not None else "Pendiente",
             f"=IF(E{r}=0,0,I{r}/E{r})" if rlc_imp is not None else "Pendiente",
-            "N/A - pago ejercicio siguiente" if es_dic else pago_476,
-            "N/A" if es_dic else f"=K{r}-E{r}",
+            "N/A - pago ejercicio siguiente" if es_ultimo else pago_476,
+            "N/A" if es_ultimo else f"=K{r}-E{r}",
             ref_pago,
             " | ".join(notas),
         ]
@@ -1608,7 +2008,7 @@ def ejecutar_area_personal(
             c = ws_p03.cell(row=r, column=ci, value=v)
             c.border = borde
             c.font = f_norm
-            if m % 2 == 0:
+            if pos_i % 2 == 0:
                 c.fill = fill_marfil
             if ci in (2, 3, 4, 5, 6):
                 c.number_format = fmt_eur
@@ -1622,7 +2022,7 @@ def ejecutar_area_personal(
             elif ci == 10 and rlc_imp is not None:
                 c.number_format = fmt_pct
             elif ci in (11, 12):
-                if es_dic:
+                if es_ultimo:
                     c.font, c.fill = f_na, fill_na
                 else:
                     c.number_format = fmt_eur
@@ -1637,11 +2037,11 @@ def ejecutar_area_personal(
     # Fila total P03 (fila 19)
     r_tot_p03 = 19
     vals_tot_p03 = [
-        f"▸ TOTAL EJERCICIO {anio_n} (ENE-DIC)", "=SUM(B7:B18)", "=SUM(C7:C18)", "=SUM(D7:D18)",
+        f"▸ TOTAL EJERCICIO {anio_n}", "=SUM(B7:B18)", "=SUM(C7:C18)", "=SUM(D7:D18)",
         "=SUM(E7:E18)", "=E19-D19", "=IF(D19=0,0,F19/D19)",
         "=SUM(H7:H18)", f"{12 - p03_rlc_faltantes}/12 RLCs", "",
-        "=SUM(K7:K17)", "=K19-SUM(E7:E17)", "Pagos Ene-Nov (Dic. en N+1)",
-        f"Saldo cierre 476 al 31/12/{anio_n}: {_fmt_eur(ss476_gen_mes.get(12, 0.0))}",
+        "=SUM(K7:K17)", "=K19-SUM(E7:E17)", f"Pagos 11 primeros meses ({MESES_NOMBRE[mes_ultimo]} en N+1)",
+        f"Saldo cierre 476 al {fecha_fin_n.strftime('%d/%m/%Y')}: {_fmt_eur(ss476_gen_mes.get(mes_ultimo, 0.0))}",
     ]
     for ci, v in enumerate(vals_tot_p03, start=1):
         c = ws_p03.cell(row=r_tot_p03, column=ci, value=v)
@@ -1654,8 +2054,8 @@ def ejecutar_area_personal(
             c.number_format = fmt_pct
 
     _auto_ancho(ws_p03, {
-        "A": 28, "B": 17, "C": 17, "D": 17, "E": 17, "F": 16, "G": 12,
-        "H": 17, "I": 16, "J": 12, "K": 22, "L": 16, "M": 26, "N": 42,
+        "A": 30, "B": 17, "C": 17, "D": 17, "E": 17, "F": 16, "G": 12,
+        "H": 17, "I": 16, "J": 12, "K": 22, "L": 16, "M": 28, "N": 44,
     })
 
     # ==========================================================================
@@ -1664,7 +2064,7 @@ def ejecutar_area_personal(
     ws_p04 = wb.create_sheet(title="P04. Pago Nóminas 465")
     _banner(
         ws_p04,
-        f"P04 · CONCILIACIÓN Y PAGO DE NÓMINAS — CUENTA 465 — {cliente.upper()} ({anio_n})",
+        f"P04 · CONCILIACIÓN Y PAGO DE NÓMINAS — CUENTA 465 — {cliente.upper()} ({rango_ej_txt})",
         "Verifica el circuito contable (Líquido Nóminas ↔ Abono 465 ↔ Cargos/pagos posteriores en 465, sumando pagos fraccionados). No exige extractos bancarios.",
         13,
     )
@@ -1679,8 +2079,8 @@ def ejecutar_area_personal(
     ])
 
     p04_dif_liq = 0
-    for m in range(1, 13):
-        r = 5 + m
+    for pos_i, m in enumerate(meses_orden, start=1):
+        r = 5 + pos_i
         liq_m = nom_mes[m]["liquido"] if m in nom_mes else 0.0
         emb_m = nom_mes[m]["embargo"] if m in nom_mes else 0.0
         hab_nom = p465_hab_nom.get(m, 0.0)
@@ -1691,7 +2091,7 @@ def ejecutar_area_personal(
 
         dif_liq = round(hab_nom - liq_m, 2)
         dif_pag = round(pag_tot - hab_tot, 2)
-        es_dic = (m == 12)
+        es_ultimo = (m == mes_ultimo)
         if abs(dif_liq) >= 0.005:
             p04_dif_liq += 1
 
@@ -1708,27 +2108,27 @@ def ejecutar_area_personal(
                 obs_list.append(f"Dif. 465-Líquido: {_fmt_eur(dif_liq)}")
         if m in p465_devol_notas:
             obs_list.extend(p465_devol_notas[m])
-        if es_dic:
+        if es_ultimo:
             if abs(dif_pag) < 0.005:
-                obs_list.append("Pagado íntegramente en dic. (0,00 € pendiente)")
+                obs_list.append(f"Pagado íntegramente en {MESES_NOMBRE[m].lower()} (0,00 € pendiente)")
             else:
-                obs_list.append(f"N/A - pago ejercicio siguiente (pend. 31/12: {_fmt_eur(abs(dif_pag))})")
+                obs_list.append(f"N/A - pago ejercicio siguiente (pend. cierre: {_fmt_eur(abs(dif_pag))})")
         elif abs(dif_pag) >= 0.005:
             obs_list.append(f"Dif. pagos en mes (revisar corte entre meses): {_fmt_eur(dif_pag)}")
         if not obs_list:
             obs_list.append("Cuadra (0,00 €)")
 
         row_vals = [
-            MESES_NOMBRE[m], liq_m, hab_nom, f"=C{r}-B{r}", f"=IF(B{r}=0,0,D{r}/B{r})",
+            mes_etiqueta[m], liq_m, hab_nom, f"=C{r}-B{r}", f"=IF(B{r}=0,0,D{r}/B{r})",
             emb_m, hab_emb, f"=C{r}+G{r}",
-            pag_tot, "N/A - pago ejercicio siguiente" if (es_dic and abs(dif_pag) >= 0.005) else f"=I{r}-H{r}",
+            pag_tot, "N/A - pago ejercicio siguiente" if (es_ultimo and abs(dif_pag) >= 0.005) else f"=I{r}-H{r}",
             movs_info, ant_m, " | ".join(obs_list),
         ]
         for ci, v in enumerate(row_vals, start=1):
             c = ws_p04.cell(row=r, column=ci, value=v)
             c.border = borde
             c.font = f_norm
-            if m % 2 == 0:
+            if pos_i % 2 == 0:
                 c.fill = fill_marfil
             if ci in (2, 3, 4, 6, 7, 8, 9, 12):
                 c.number_format = fmt_eur
@@ -1747,19 +2147,20 @@ def ejecutar_area_personal(
                 else:
                     c.font, c.fill = f_diff, fill_diff
 
-    # Fila total anual P04 (fila 18) — clave para comprobar el cuadre global de pagos partidos entre meses
+    # Fila total anual P04 (fila 18)
     r_tot_p04 = 18
-    tot_liq_mens = round(sum(nom_mes[m]["liquido"] for m in range(1, 13) if m in nom_mes), 2)
+    tot_liq_mens = round(sum(nom_mes[m]["liquido"] for m in meses_orden if m in nom_mes), 2)
+    tot_liq_ref = nom_anual["liquido"] if (nom_anual and not nom_mes) else tot_liq_mens
     tot_hab_465_nom = round(sum(p465_hab_nom.values()), 2)
     tot_hab_465_emb = round(sum(p465_hab_emb.values()), 2)
     tot_pag_465_all = round(sum(p465_pag_nom.values()) + sum(p465_pag_emb.values()), 2)
     dif_global_465 = round(tot_pag_465_all - (tot_hab_465_nom + tot_hab_465_emb), 2)
 
     vals_tot_p04 = [
-        f"▸ TOTAL ANUAL {anio_n} (GLOBAL)", "=SUM(B6:B17)", "=SUM(C6:C17)", "=C18-B18", "=IF(B18=0,0,D18/B18)",
+        f"▸ TOTAL EJERCICIO {anio_n} (GLOBAL)", "=SUM(B6:B17)", "=SUM(C6:C17)", "=C18-B18", "=IF(B18=0,0,D18/B18)",
         "=SUM(F6:F17)", "=SUM(G6:G17)", "=SUM(H6:H17)", "=SUM(I6:I17)", "=I18-H18",
         f"{sum(p465_pag_count.values())} pagos totales", "=SUM(L6:L17)",
-        f"Saldo 31/12/{anio_n}: Nóminas {_fmt_eur(saldo_fin_465_nom)} | Embargos {_fmt_eur(saldo_fin_465_emb)}",
+        f"Saldo cierre {fecha_fin_n.strftime('%d/%m/%Y')}: Nóminas {_fmt_eur(saldo_fin_465_nom)} | Embargos {_fmt_eur(saldo_fin_465_emb)}",
     ]
     for ci, v in enumerate(vals_tot_p04, start=1):
         c = ws_p04.cell(row=r_tot_p04, column=ci, value=v)
@@ -1777,17 +2178,18 @@ def ejecutar_area_personal(
     })
 
     # ==========================================================================
-    # PESTAÑA 5: P05. IRPF 4751 y Mod.111
+    # PESTAÑA 5: P05. IRPF 4751 y Mod.111 (SOPORTA MENSUAL Y TRIMESTRAL)
     # ==========================================================================
     ws_p05 = wb.create_sheet(title="P05. IRPF 4751 y Mod.111")
+    modo_111_lbl = "TRIMESTRAL (1T–4T)" if es_mod111_trimestral else "MENSUAL (12 MESES)"
     _banner(
         ws_p05,
-        f"P05 · RETENCIONES DE NÓMINA, CUENTA 4751 Y MODELO 111 (SOLO TRABAJO) — {cliente.upper()} ({anio_n})",
+        f"P05 · RETENCIONES DE NÓMINA, CUENTA 4751 Y MODELO 111 ({modo_111_lbl}) — {cliente.upper()} ({rango_ej_txt})",
         "Regla Verum: Se compara EXCLUSIVAMENTE con las casillas de Rendimientos del Trabajo del Modelo 111 (03+06), excluyendo profesionales/actividades económicas (casilla 09).",
         14,
     )
 
-    ws_p05["A4"] = f"1. CONCILIACIÓN MENSUAL IRPF TRABAJADORES — SUBCUENTA(S) SELECCIONADA(S): {', '.join(ctas_4751_trab) or 'No detectada'}"
+    ws_p05["A4"] = f"1. CONCILIACIÓN {modo_111_lbl} IRPF TRABAJADORES — SUBCUENTA(S): {', '.join(ctas_4751_trab) or 'No detectada'}"
     ws_p05["A4"].font = f_sec
     _estilo_hdr(ws_p05, 5, [
         "Periodo", "IRPF Nóminas (€)", "Abono 4751 Trabajo (€)", "Dif. 4751 − Nóminas (€)", "Dif. 4751 (%)",
@@ -1796,10 +2198,10 @@ def ejecutar_area_personal(
         "Info: Mod.111 Act.Econ [09] (€)", "Info: Total Ingreso Mod.111 (€)", "Estado",
     ])
 
-    # Fila 6: Saldo Apertura 01/01 (Dic N-1 pagado en enero N)
+    # Fila 6: Saldo Apertura (último periodo N-1 pagado en el primer mes del ejercicio N)
     dif_ap_4751 = round(pago_ap_4751 - saldo_ap_4751, 2)
     vals_ap_4751 = [
-        f"Saldo Apertura 01/01/{anio_n} (Dic. {anio_n1})", None, saldo_ap_4751, None, None,
+        f"Saldo Apertura {fecha_ini_n.strftime('%d/%m/%Y')} (periodo ant.)", None, saldo_ap_4751, None, None,
         "N/A (ej. anterior)", None, None, pago_ap_4751, "=I6-C6", pago_ap_4751_ref, None, None,
         "Cancelación saldo apertura OK" if abs(dif_ap_4751) < 0.005 else f"Dif. apertura: {_fmt_eur(dif_ap_4751)}",
     ]
@@ -1812,77 +2214,157 @@ def ejecutar_area_personal(
             c.number_format = fmt_eur
 
     p05_con_dif = 0
-    for m in range(1, 13):
-        r = 6 + m
-        irpf_nom = nom_mes[m]["irpf"] if m in nom_mes else 0.0
-        ab_4751 = irpf4751_gen_mes.get(m, 0.0)
-        dif_4751 = round(ab_4751 - irpf_nom, 2)
+    if es_mod111_trimestral:
+        # Construimos los 4 trimestres en el orden cronológico real del ejercicio
+        # Ej. Oct-Dic 2025 -> 4T, Ene-Mar 2026 -> 1T, Abr-Jun 2026 -> 2T, Jul-Sep 2026 -> 3T
+        trims_orden = []
+        for idx_t in range(4):
+            bloque_m = meses_orden[idx_t * 3 : (idx_t + 1) * 3]
+            num_t = ((bloque_m[0] - 1) // 3) + 1
+            an_t = mes_anio[bloque_m[0]]
+            lbl_t = f"{num_t}T {an_t} ({MESES_NOMBRE[bloque_m[0]][:3]}-{MESES_NOMBRE[bloque_m[-1]][:3]})"
+            trims_orden.append((num_t, an_t, lbl_t, bloque_m))
 
-        info_111 = m111_mes.get(m)
-        m111_trab = info_111["trabajo_ret_total"] if info_111 else None
-        m111_act = info_111["act_econ_ret"] if info_111 else None
-        m111_tot = info_111["total_modelo_111"] if info_111 else None
-        dif_111 = round(m111_trab - irpf_nom, 2) if m111_trab is not None else None
+        for pos_t, (num_t, an_t, lbl_t, bloque_m) in enumerate(trims_orden, start=1):
+            r = 6 + pos_t
+            irpf_nom_t = round(sum(nom_mes[m]["irpf"] for m in bloque_m if m in nom_mes), 2)
+            ab_4751_t = round(sum(irpf4751_gen_mes.get(m, 0.0) for m in bloque_m), 2)
+            dif_4751_t = round(ab_4751_t - irpf_nom_t, 2)
 
-        es_dic = (m == 12)
-        pag_4751 = None if es_dic else irpf4751_pag_mes.get(m, 0.0)
-        dif_pag = None if (es_dic or m111_trab is None) else round(pag_4751 - m111_trab, 2)
+            info_111 = m111_trim.get(num_t)
+            m111_trab = info_111["trabajo_ret_total"] if info_111 else None
+            m111_act = info_111["act_econ_ret"] if info_111 else None
+            m111_tot = info_111["total_modelo_111"] if info_111 else None
+            dif_111 = round(m111_trab - irpf_nom_t, 2) if m111_trab is not None else None
 
-        if abs(dif_4751) >= 0.005 or (dif_111 is not None and abs(dif_111) >= 0.005) or (dif_pag is not None and abs(dif_pag) >= 0.005):
-            p05_con_dif += 1
+            es_ultimo_t = (pos_t == 4)
+            pag_4751_t = None if es_ultimo_t else irpf4751_pag_trim.get(num_t, 0.0)
+            dif_pag_t = None if (es_ultimo_t or m111_trab is None) else round(pag_4751_t - m111_trab, 2)
 
-        if es_dic:
-            ref_p = f"N/A - ejercicio siguiente (Pres. {info_111['fecha_presentacion']})" if info_111 else "N/A - ejercicio siguiente"
-            est = "Cuadra (0,00 €) | Pago N+1" if (abs(dif_4751) < 0.005 and dif_111 is not None and abs(dif_111) < 0.005) else "Con diferencia"
-        else:
-            ref_p = f"{', '.join(irpf4751_pag_fechas.get(m, []))} (As. {', '.join(irpf4751_pag_as.get(m, []))})"
-            est = "Cuadra (0,00 €)" if (
-                abs(dif_4751) < 0.005 and dif_111 is not None and abs(dif_111) < 0.005 and dif_pag is not None and abs(dif_pag) < 0.005
-            ) else ("Pendiente Mod. 111" if m111_trab is None else "Con diferencia")
+            if abs(dif_4751_t) >= 0.005 or (dif_111 is not None and abs(dif_111) >= 0.005) or (dif_pag_t is not None and abs(dif_pag_t) >= 0.005):
+                p05_con_dif += 1
 
-        row_vals = [
-            MESES_NOMBRE[m], irpf_nom, ab_4751, f"=C{r}-B{r}", f"=IF(B{r}=0,0,D{r}/B{r})",
-            m111_trab if m111_trab is not None else "Pendiente",
-            f"=F{r}-B{r}" if m111_trab is not None else "Pendiente",
-            f"=IF(B{r}=0,0,G{r}/B{r})" if m111_trab is not None else "Pendiente",
-            "N/A - ejercicio siguiente" if es_dic else pag_4751,
-            "N/A" if es_dic else (f"=I{r}-F{r}" if m111_trab is not None else "Pendiente"),
-            ref_p, m111_act, m111_tot, est,
-        ]
-        for ci, v in enumerate(row_vals, start=1):
-            c = ws_p05.cell(row=r, column=ci, value=v)
-            c.border = borde
-            c.font = f_norm
-            if m % 2 == 0:
-                c.fill = fill_marfil
-            if ci in (2, 3, 4, 6, 7, 12, 13):
-                if v not in (None, "Pendiente"):
+            if es_ultimo_t:
+                ref_p = f"N/A - ejercicio siguiente (Pres. {info_111['fecha_presentacion']})" if info_111 else "N/A - ejercicio siguiente"
+                est = "Cuadra (0,00 €) | Pago N+1" if (abs(dif_4751_t) < 0.005 and dif_111 is not None and abs(dif_111) < 0.005) else (
+                    "Mod. 111 cuadra (revisar 4751)" if (dif_111 is not None and abs(dif_111) < 0.005) else "Con diferencia"
+                )
+            else:
+                ref_p = f"{', '.join(irpf4751_pag_trim_fechas.get(num_t, []))} (As. {', '.join(irpf4751_pag_trim_as.get(num_t, []))})"
+                est = "Cuadra (0,00 €)" if (
+                    abs(dif_4751_t) < 0.005 and dif_111 is not None and abs(dif_111) < 0.005 and dif_pag_t is not None and abs(dif_pag_t) < 0.005
+                ) else ("Pendiente Mod. 111" if m111_trab is None else "Con diferencia")
+
+            row_vals = [
+                lbl_t, irpf_nom_t, ab_4751_t, f"=C{r}-B{r}", f"=IF(B{r}=0,0,D{r}/B{r})",
+                m111_trab if m111_trab is not None else "Pendiente",
+                f"=F{r}-B{r}" if m111_trab is not None else "Pendiente",
+                f"=IF(B{r}=0,0,G{r}/B{r})" if m111_trab is not None else "Pendiente",
+                "N/A - ejercicio siguiente" if es_ultimo_t else pag_4751_t,
+                "N/A" if es_ultimo_t else (f"=I{r}-F{r}" if m111_trab is not None else "Pendiente"),
+                ref_p, m111_act, m111_tot, est,
+            ]
+            for ci, v in enumerate(row_vals, start=1):
+                c = ws_p05.cell(row=r, column=ci, value=v)
+                c.border = borde
+                c.font = f_norm
+                if pos_t % 2 == 0:
+                    c.fill = fill_marfil
+                if ci in (2, 3, 4, 6, 7, 12, 13) and v not in (None, "Pendiente"):
                     c.number_format = fmt_eur
-            elif ci in (5, 8):
-                if v not in (None, "Pendiente"):
+                elif ci in (5, 8) and v not in (None, "Pendiente"):
                     c.number_format = fmt_pct
-            elif ci in (9, 10):
-                if es_dic:
-                    c.font, c.fill = f_na, fill_na
-                elif v not in (None, "Pendiente"):
-                    c.number_format = fmt_eur
-            elif ci == 14:
-                if "Cuadra" in est:
-                    c.font, c.fill = f_ok, fill_ok
-                elif "Pendiente" in est:
-                    c.font, c.fill = f_pend, fill_pend
-                else:
-                    c.font, c.fill = f_diff, fill_diff
+                elif ci in (9, 10):
+                    if es_ultimo_t:
+                        c.font, c.fill = f_na, fill_na
+                    elif v not in (None, "Pendiente"):
+                        c.number_format = fmt_eur
+                elif ci == 14:
+                    if "Cuadra" in est:
+                        c.font, c.fill = f_ok, fill_ok
+                    elif "Pendiente" in est:
+                        c.font, c.fill = f_pend, fill_pend
+                    else:
+                        c.font, c.fill = f_diff, fill_diff
 
-    # Fila total P05 (fila 19)
-    r_tot_p05 = 19
-    vals_tot_p05 = [
-        f"▸ TOTAL EJERCICIO {anio_n} (ENE-DIC)", "=SUM(B7:B18)", "=SUM(C7:C18)", "=C19-B19", "=IF(B19=0,0,D19/B19)",
-        "=SUM(F7:F18)", "=F19-B19", "=IF(B19=0,0,G19/B19)",
-        "=SUM(I7:I17)", "=I19-SUM(F7:F17)", "Pagos Ene-Nov (Dic. en N+1)",
-        "=SUM(L7:L18)", "=SUM(M7:M18)",
-        "Cuadra 100 % (0,00 €)" if p05_con_dif == 0 else f"{p05_con_dif} mes(es) con diferencia",
-    ]
+        r_tot_p05 = 11
+        vals_tot_p05 = [
+            f"▸ TOTAL EJERCICIO {anio_n} (4 TRIM.)", "=SUM(B7:B10)", "=SUM(C7:C10)", "=C11-B11", "=IF(B11=0,0,D11/B11)",
+            "=SUM(F7:F10)", "=F11-B11", "=IF(B11=0,0,G11/B11)",
+            "=SUM(I7:I9)", "=I11-SUM(F7:F9)", "Pagos 3 primeros trim. (4º en N+1)",
+            "=SUM(L7:L10)", "=SUM(M7:M10)",
+            "Cuadra 100 % (0,00 €)" if p05_con_dif == 0 else f"{p05_con_dif} trim. con diferencia",
+        ]
+    else:
+        for pos_i, m in enumerate(meses_orden, start=1):
+            r = 6 + pos_i
+            irpf_nom = nom_mes[m]["irpf"] if m in nom_mes else 0.0
+            ab_4751 = irpf4751_gen_mes.get(m, 0.0)
+            dif_4751 = round(ab_4751 - irpf_nom, 2)
+
+            info_111 = m111_mes.get(m)
+            m111_trab = info_111["trabajo_ret_total"] if info_111 else None
+            m111_act = info_111["act_econ_ret"] if info_111 else None
+            m111_tot = info_111["total_modelo_111"] if info_111 else None
+            dif_111 = round(m111_trab - irpf_nom, 2) if m111_trab is not None else None
+
+            es_ultimo = (m == mes_ultimo)
+            pag_4751 = None if es_ultimo else irpf4751_pag_mes.get(m, 0.0)
+            dif_pag = None if (es_ultimo or m111_trab is None) else round(pag_4751 - m111_trab, 2)
+
+            if abs(dif_4751) >= 0.005 or (dif_111 is not None and abs(dif_111) >= 0.005) or (dif_pag is not None and abs(dif_pag) >= 0.005):
+                p05_con_dif += 1
+
+            if es_ultimo:
+                ref_p = f"N/A - ejercicio siguiente (Pres. {info_111['fecha_presentacion']})" if info_111 else "N/A - ejercicio siguiente"
+                est = "Cuadra (0,00 €) | Pago N+1" if (abs(dif_4751) < 0.005 and dif_111 is not None and abs(dif_111) < 0.005) else "Con diferencia"
+            else:
+                ref_p = f"{', '.join(irpf4751_pag_fechas.get(m, []))} (As. {', '.join(irpf4751_pag_as.get(m, []))})"
+                est = "Cuadra (0,00 €)" if (
+                    abs(dif_4751) < 0.005 and dif_111 is not None and abs(dif_111) < 0.005 and dif_pag is not None and abs(dif_pag) < 0.005
+                ) else ("Pendiente Mod. 111" if m111_trab is None else "Con diferencia")
+
+            row_vals = [
+                mes_etiqueta[m], irpf_nom, ab_4751, f"=C{r}-B{r}", f"=IF(B{r}=0,0,D{r}/B{r})",
+                m111_trab if m111_trab is not None else "Pendiente",
+                f"=F{r}-B{r}" if m111_trab is not None else "Pendiente",
+                f"=IF(B{r}=0,0,G{r}/B{r})" if m111_trab is not None else "Pendiente",
+                "N/A - ejercicio siguiente" if es_ultimo else pag_4751,
+                "N/A" if es_ultimo else (f"=I{r}-F{r}" if m111_trab is not None else "Pendiente"),
+                ref_p, m111_act, m111_tot, est,
+            ]
+            for ci, v in enumerate(row_vals, start=1):
+                c = ws_p05.cell(row=r, column=ci, value=v)
+                c.border = borde
+                c.font = f_norm
+                if pos_i % 2 == 0:
+                    c.fill = fill_marfil
+                if ci in (2, 3, 4, 6, 7, 12, 13) and v not in (None, "Pendiente"):
+                    c.number_format = fmt_eur
+                elif ci in (5, 8) and v not in (None, "Pendiente"):
+                    c.number_format = fmt_pct
+                elif ci in (9, 10):
+                    if es_ultimo:
+                        c.font, c.fill = f_na, fill_na
+                    elif v not in (None, "Pendiente"):
+                        c.number_format = fmt_eur
+                elif ci == 14:
+                    if "Cuadra" in est:
+                        c.font, c.fill = f_ok, fill_ok
+                    elif "Pendiente" in est:
+                        c.font, c.fill = f_pend, fill_pend
+                    else:
+                        c.font, c.fill = f_diff, fill_diff
+
+        r_tot_p05 = 19
+        vals_tot_p05 = [
+            f"▸ TOTAL EJERCICIO {anio_n}", "=SUM(B7:B18)", "=SUM(C7:C18)", "=C19-B19", "=IF(B19=0,0,D19/B19)",
+            "=SUM(F7:F18)", "=F19-B19", "=IF(B19=0,0,G19/B19)",
+            "=SUM(I7:I17)", "=I19-SUM(F7:F17)", f"Pagos 11 primeros meses ({MESES_NOMBRE[mes_ultimo]} en N+1)",
+            "=SUM(L7:L18)", "=SUM(M7:M18)",
+            "Cuadra 100 % (0,00 €)" if p05_con_dif == 0 else f"{p05_con_dif} mes(es) con diferencia",
+        ]
+
     for ci, v in enumerate(vals_tot_p05, start=1):
         c = ws_p05.cell(row=r_tot_p05, column=ci, value=v)
         c.border = borde_tot
@@ -1894,10 +2376,11 @@ def ejecutar_area_personal(
             c.number_format = fmt_pct
 
     # Tabla auxiliar P05-B: Otras subcuentas 4751 excluidas del cuadre de nóminas
-    ws_p05["A21"] = "2. DESGLOSE DE TODAS LAS SUBCUENTAS 4751 DEL DIARIO (TRAZABILIDAD DE EXCLUSIÓN DE NO-TRABAJADORES)"
-    ws_p05["A21"].font = f_sec
-    _estilo_hdr(ws_p05, 22, ["Subcuenta 4751", "Denominación en Diario", "Total Abonos Operativos (€)", "Nº Movimientos", "Tratamiento en P05"])
-    r_4751 = 23
+    r_sec_4751 = r_tot_p05 + 2
+    ws_p05[f"A{r_sec_4751}"] = "2. DESGLOSE DE TODAS LAS SUBCUENTAS 4751 DEL DIARIO (TRAZABILIDAD DE EXCLUSIÓN DE NO-TRABAJADORES)"
+    ws_p05[f"A{r_sec_4751}"].font = f_sec
+    _estilo_hdr(ws_p05, r_sec_4751 + 1, ["Subcuenta 4751", "Denominación en Diario", "Total Abonos Operativos (€)", "Nº Movimientos", "Tratamiento en P05"])
+    r_4751 = r_sec_4751 + 2
     for cta, info in sorted(resumen_4751_todas.items()):
         incluida = cta in ctas_4751_trab
         vals = [cta, info["nom"], info["haber_op"], info["rows"],
@@ -1914,18 +2397,18 @@ def ejecutar_area_personal(
 
     _auto_ancho(ws_p05, {
         "A": 28, "B": 16, "C": 17, "D": 16, "E": 11, "F": 18, "G": 16, "H": 11,
-        "I": 21, "J": 16, "K": 28, "L": 18, "M": 18, "N": 26,
+        "I": 21, "J": 16, "K": 28, "L": 18, "M": 18, "N": 28,
     })
 
     # ==========================================================================
-    # PESTAÑA 0 (PRIMERA): 00. Resumen Área Personal
+    # PESTAÑA 0 (PRIMERA): 00. Resumen Área Personal (CON FÓRMULAS ENLAZADAS)
     # ==========================================================================
     ws_res = wb.active
     ws_res.title = "00. Resumen Área Personal"
     _banner(
         ws_res,
-        f"ÁREA DE PERSONAL · RESUMEN EJECUTIVO DE LAS 5 PRUEBAS (P01–P05) — {cliente.upper()} ({anio_n})",
-        f"Generado automáticamente el {datetime.datetime.now().strftime('%d/%m/%Y %H:%M')} por SeviAI Motor Determinista para Verum Auditores · Sin tolerancias ni juicios de materialidad.",
+        f"ÁREA DE PERSONAL · RESUMEN EJECUTIVO DE LAS 5 PRUEBAS (P01–P05) — {cliente.upper()} ({rango_ej_txt})",
+        f"Generado automáticamente el {datetime.datetime.now().strftime('%d/%m/%Y %H:%M')} por SeviAI Motor Determinista para Verum Auditores · Todas las celdas calculadas muestran su fórmula.",
         7,
     )
 
@@ -1933,68 +2416,72 @@ def ejecutar_area_personal(
     ws_res["A4"].font = f_sec
     _estilo_hdr(ws_res, 5, [
         "Código", "Prueba de Auditoría", "Resultado Principal / Magnitud Clave",
-        "Diferencia Exacta (€ / p.p.)", "Diferencia (%)", "Estado Objetivo", "Pestaña de Detalle",
+        "Diferencia Exacta (€)", "Diferencia (%)", "Estado Objetivo", "Pestaña de Detalle",
     ])
 
     tot_ss_476_anual = round(sum(ss476_gen_mes.values()), 2)
-    tot_ss_nom_anual = round(sum(nom_mes[m]["ss_total"] for m in range(1, 13) if m in nom_mes), 2)
+    tot_ss_nom_anual = round(sum(nom_mes[m]["ss_total"] for m in meses_orden if m in nom_mes), 2)
+    if tot_ss_nom_anual == 0 and nom_anual:
+        tot_ss_nom_anual = nom_anual["ss_total"]
     dif_p03_476 = round(tot_ss_476_anual - tot_ss_nom_anual, 2)
-    dif_p03_rlc_dic = round(rlc_mes[12]["importe"] - ss476_gen_mes.get(12, 0.0), 2) if (12 in rlc_mes and rlc_mes[12]["importe"] is not None) else None
-    dif_p04_liq_anual = round(tot_hab_465_nom - tot_liq_mens, 2)
+    dif_p03_rlc_ult = round(rlc_mes[mes_ultimo]["importe"] - ss476_gen_mes.get(mes_ultimo, 0.0), 2) if (mes_ultimo in rlc_mes and rlc_mes[mes_ultimo]["importe"] is not None) else None
+    dif_p04_liq_anual = round(tot_hab_465_nom - tot_liq_ref, 2)
     tot_irpf_4751 = round(sum(irpf4751_gen_mes.values()), 2)
-    tot_irpf_111 = round(sum(m111_mes[m]["trabajo_ret_total"] for m in m111_mes), 2)
+    tot_irpf_111 = round(
+        sum(d["trabajo_ret_total"] for d in (m111_trim.values() if es_mod111_trimestral else m111_mes.values())), 2
+    )
     dif_p05_anual = round(tot_irpf_4751 - irpf_anual_nom, 2)
+    dif_p05_111 = round(tot_irpf_111 - irpf_anual_nom, 2)
 
     filas_resumen = [
         (
             "P01-A", "Devengado Nóminas ↔ Cuenta 640 (Anual)",
             f"Nóminas {_fmt_eur(bruto_anual_ref)} vs Cta 640 {_fmt_eur(tot_640_n)}",
-            dif_640_anual, dif_640_anual / bruto_anual_ref if bruto_anual_ref else 0.0,
+            "='P01. Nóminas-Contab-M190'!D40", "='P01. Nóminas-Contab-M190'!E40",
             "Con diferencia (641 = " + _fmt_eur(tot_641_n) + ")" if abs(dif_640_anual) >= 0.005 else "Cuadra (0,00 €)",
             "P01. Nóminas-Contab-M190",
         ),
         (
             "P01-B", "SS Empresa Nóminas ↔ Cuenta 642 (Anual)",
             f"Nóminas {_fmt_eur(ss_emp_anual_ref)} vs Cta 642 {_fmt_eur(tot_642_n)}",
-            dif_642_anual, dif_642_anual / ss_emp_anual_ref if ss_emp_anual_ref else 0.0,
+            "='P01. Nóminas-Contab-M190'!D41", "='P01. Nóminas-Contab-M190'!E41",
             "Con diferencia" if abs(dif_642_anual) >= 0.005 else "Cuadra (0,00 €)",
             "P01. Nóminas-Contab-M190",
         ),
         (
             "P01-C", "Devengado Nóminas ↔ Modelo 190 (Trabajo A+E+L)",
-            f"Nóminas {_fmt_eur(bruto_anual_ref)} vs Mod.190 Trabajo {_fmt_eur(m190_trab_perc)}" if m190_trab_perc is not None else "Pendiente Mod. 190",
-            round(m190_trab_perc - bruto_anual_ref, 2) if m190_trab_perc is not None else "Pendiente",
-            (m190_trab_perc - bruto_anual_ref) / bruto_anual_ref if (m190_trab_perc is not None and bruto_anual_ref) else None,
-            "Cuadra (0,00 €)" if (m190_trab_perc is not None and abs(m190_trab_perc - bruto_anual_ref) < 0.005) else ("Pendiente" if m190_trab_perc is None else "Con diferencia"),
+            f"Nóminas {_fmt_eur(bruto_anual_ref)} vs Mod.190 Trabajo {_fmt_eur(m190_trab_perc)}" if m190_trab_perc is not None else ("N/A — ejercicio partido" if m190_no_aplica else "Pendiente Mod. 190"),
+            "='P01. Nóminas-Contab-M190'!D42" if m190_trab_perc is not None else ("N/A" if m190_no_aplica else "Pendiente"),
+            "='P01. Nóminas-Contab-M190'!E42" if m190_trab_perc is not None else ("N/A" if m190_no_aplica else "-"),
+            "Cuadra (0,00 €)" if (m190_trab_perc is not None and abs(m190_trab_perc - bruto_anual_ref) < 0.005) else ("N/A (ejercicio partido)" if m190_no_aplica else ("Pendiente" if m190_trab_perc is None else "Con diferencia")),
             "P01. Nóminas-Contab-M190",
         ),
         (
-            "P02", "Coste Medio por Empleado vs Convenio Colectivo",
-            f"Sueldo med. {anio_n1}: {_fmt_eur(sueldo_med_n1)} → {anio_n}: {_fmt_eur(sueldo_med_n)} (Conv. +{str(round(convenio['incremento_pct'], 2)).replace('.', ',')} %)" if (sueldo_med_n1 and sueldo_med_n and convenio and convenio["incremento_pct"] is not None) else "Ver pestaña P02",
-            f"{dif_pp:+.3f} p.p.".replace(".", ",") if dif_pp is not None else "Pendiente",
-            var_sueldo_pct,
-            "Calculado (sin conclusión de materialidad)",
-            "P02. Coste Medio y Convenio",
+            "P02", "Recálculo Analítico Gasto Personal vs Convenio",
+            f"Teórico {_fmt_eur(gasto_teorico_p02)} vs Cía {_fmt_eur(tot_640_n)} (Plantilla {pm_n1}→{pm_n})" if gasto_teorico_p02 is not None else "Ver pestaña P02. Recálculo SyS",
+            "='P02. Recálculo SyS'!E41", "='P02. Recálculo SyS'!E42",
+            "Calculado (hoja modelo Verum)",
+            "P02. Recálculo SyS",
         ),
         (
             "P03", "Seguridad Social: Nóminas ↔ 476 ↔ RLC ↔ Pago",
-            f"476 Anual {_fmt_eur(tot_ss_476_anual)} | RLC Dic {_fmt_eur(rlc_mes[12]['importe']) if (12 in rlc_mes and rlc_mes[12]['importe'] is not None) else 'N/A'} | Faltan {p03_rlc_faltantes} RLCs",
-            dif_p03_476, dif_p03_476 / tot_ss_nom_anual if tot_ss_nom_anual else 0.0,
-            f"Pendiente {p03_rlc_faltantes} RLCs | Dif. RLC Dic: {_fmt_eur(dif_p03_rlc_dic)}" if dif_p03_rlc_dic is not None else f"Pendiente {p03_rlc_faltantes} RLCs",
+            f"476 Anual {_fmt_eur(tot_ss_476_anual)} | RLC {MESES_NOMBRE[mes_ultimo][:3]} {_fmt_eur(rlc_mes[mes_ultimo]['importe']) if (mes_ultimo in rlc_mes and rlc_mes[mes_ultimo]['importe'] is not None) else 'N/A'} | Faltan {p03_rlc_faltantes} RLCs",
+            "='P03. Seg. Social 476 y RLC'!F19", "='P03. Seg. Social 476 y RLC'!G19",
+            f"Pendiente {p03_rlc_faltantes} RLCs | Dif. RLC {MESES_NOMBRE[mes_ultimo][:3]}: {_fmt_eur(dif_p03_rlc_ult)}" if dif_p03_rlc_ult is not None else f"Pendiente {p03_rlc_faltantes} RLCs",
             "P03. Seg. Social 476 y RLC",
         ),
         (
             "P04", "Pago de Nóminas: Líquido ↔ 465 ↔ Pagos",
-            f"Líquido {_fmt_eur(tot_liq_mens)} vs Abono 46500001 {_fmt_eur(tot_hab_465_nom)} | Sdo 31/12: {_fmt_eur(saldo_fin_465_nom + saldo_fin_465_emb)}",
-            dif_p04_liq_anual, dif_p04_liq_anual / tot_liq_mens if tot_liq_mens else 0.0,
-            "Con diferencias por anticipos 460 (pagos cuadran)" if abs(dif_p04_liq_anual) >= 0.005 else "Cuadra (0,00 €)",
+            f"Líquido {_fmt_eur(tot_liq_ref)} vs Abono 465 {_fmt_eur(tot_hab_465_nom)} | Sdo cierre: {_fmt_eur(saldo_fin_465_nom + saldo_fin_465_emb)}",
+            "='P04. Pago Nóminas 465'!D18", "='P04. Pago Nóminas 465'!E18",
+            "Con diferencia (revisar anticipos 460)" if abs(dif_p04_liq_anual) >= 0.005 else "Cuadra (0,00 €)",
             "P04. Pago Nóminas 465",
         ),
         (
-            "P05", "IRPF Trabajadores: Nóminas ↔ 4751 ↔ Mod. 111 ↔ Pago",
+            "P05", f"IRPF Trabajadores: Nóminas ↔ 4751 ↔ Mod. 111 ({'Trim.' if es_mod111_trimestral else 'Mens.'})",
             f"Nóminas {_fmt_eur(irpf_anual_nom)} | 4751 {_fmt_eur(tot_irpf_4751)} | Mod.111 Trab. {_fmt_eur(tot_irpf_111)}",
-            dif_p05_anual, dif_p05_anual / irpf_anual_nom if irpf_anual_nom else 0.0,
-            "Cuadra 100 % (0,00 € en 12 meses)" if p05_con_dif == 0 else f"Con diferencia ({p05_con_dif} meses)",
+            f"='P05. IRPF 4751 y Mod.111'!D{r_tot_p05}", f"='P05. IRPF 4751 y Mod.111'!E{r_tot_p05}",
+            "Cuadra 100 % (0,00 €)" if p05_con_dif == 0 else (f"Mod. 111 cuadra (0,00 €) | Revisar 4751" if abs(dif_p05_111) < 0.005 else f"Con diferencia ({p05_con_dif} periodos)"),
             "P05. IRPF 4751 y Mod.111",
         ),
     ]
@@ -2004,11 +2491,11 @@ def ejecutar_area_personal(
         ws_res.cell(row=idx_r, column=2, value=prb).font = f_bold
         ws_res.cell(row=idx_r, column=3, value=mag).font = f_norm
         c_d = ws_res.cell(row=idx_r, column=4, value=dif_v)
-        if isinstance(dif_v, (int, float)):
+        if isinstance(dif_v, (int, float)) or str(dif_v).startswith("="):
             c_d.number_format = fmt_eur
         c_d.font = f_bold
         c_p = ws_res.cell(row=idx_r, column=5, value=pct_v if pct_v is not None else "-")
-        if isinstance(pct_v, (int, float)):
+        if isinstance(pct_v, (int, float)) or str(pct_v).startswith("="):
             c_p.number_format = fmt_pct
         c_e = ws_res.cell(row=idx_r, column=6, value=est)
         ws_res.cell(row=idx_r, column=7, value=pest).font = f_nota
@@ -2020,10 +2507,10 @@ def ejecutar_area_personal(
 
         if "Cuadra" in est:
             c_e.font, c_e.fill = f_ok, fill_ok
+        elif "N/A" in est or "Calculado" in est:
+            c_e.font, c_e.fill = f_na, fill_na
         elif "Pendiente" in est:
             c_e.font, c_e.fill = f_pend, fill_pend
-        elif "Calculado" in est:
-            c_e.font, c_e.fill = f_na, fill_na
         else:
             c_e.font, c_e.fill = f_diff, fill_diff
 
@@ -2032,33 +2519,38 @@ def ejecutar_area_personal(
     ws_res["A15"].font = f_sec
     faltantes_res = []
     if len(nom_mes) < 12:
-        faltantes_res.append(f"Nóminas mensuales: {len(nom_mes)}/12")
+        faltantes_res.append(f"Nóminas mensuales / fichas: {len(nom_mes)}/12")
     if not nom_anual:
         faltantes_res.append("Resumen anual de nóminas: pendiente/no reconocido")
-    if not m190:
+    if not m190 and not es_partido:
         faltantes_res.append("Modelo 190: pendiente")
-    if len(m111_mes) < 12:
-        faltantes_res.append(f"Modelos 111: {len(m111_mes)}/12")
+    if es_mod111_trimestral:
+        if len(m111_trim) < 4:
+            faltantes_res.append(f"Modelos 111 trimestrales: {len(m111_trim)}/4")
+    elif len(m111_mes) < 12:
+        faltantes_res.append(f"Modelos 111 mensuales: {len(m111_mes)}/12")
     if p03_rlc_faltantes > 0:
         faltantes_res.append(f"RLCs: {12 - p03_rlc_faltantes}/12")
-    if not pm_por_anio:
-        faltantes_res.append("Plantillas medias: pendientes")
+    if anio_n not in pm_por_anio or anio_n1 not in pm_por_anio:
+        faltantes_res.append(f"Plantillas medias detectadas: {sorted(pm_por_anio.keys())}")
     if not convenio:
         faltantes_res.append("Convenio colectivo: pendiente")
     txt_doc_pend = (
         "Documentación pendiente o parcial detectada: " + " | ".join(faltantes_res) + "."
         if faltantes_res
-        else "Todas las fuentes documentales esperadas se procesaron al 100 %."
+        else "Todas las fuentes documentales aplicables al ejercicio se procesaron al 100 %."
     )
+    if es_partido:
+        txt_doc_pend += f" Ejercicio partido ({rango_ej_txt}): Modelo 190 marcado como N/A."
     if avisos_lectura:
-        txt_doc_pend += f" Avisos de formato en {len(avisos_lectura)} archivo(s) (ver pestaña 'Trazabilidad Fuentes')."
+        txt_doc_pend += f" Avisos de formato en {len(avisos_lectura)} archivo(s) (ver 'Trazabilidad Fuentes')."
 
     notas_ej = [
         ("Documentación detectada y pendiente", txt_doc_pend),
         ("Tratamiento de cierre contable",
          f"Se han detectado y excluido automáticamente los asientos de cierre/regularización del Diario {anio_n} (Asiento(s): {', '.join(str(x) for x in sorted(cierre_ids_n)) or 'Ninguno'}) para no distorsionar el cierre ni confundir regularizaciones con pagos bancarios."),
         ("Separación fiscal en Mod. 111 y Mod. 190",
-         "Tanto en Modelo 190 como en los Modelos 111 se aíslan estrictamente los Rendimientos del Trabajo (Claves A+E+L en 190 y Casillas 03+06 en 111), excluyendo profesionales (Clave G) y actividades ganaderas/agrícolas (Clave H / Casilla 09)."),
+         "Tanto en Modelo 190 como en los Modelos 111 (mensuales o trimestrales) se aíslan estrictamente los Rendimientos del Trabajo (Claves A+E+L en 190 y Casillas 03+06 en 111), excluyendo profesionales (Clave G / Casilla 09)."),
         ("Privacidad y rigor determinista",
          "El 100 % de las extracciones y cálculos de este papel de trabajo se han ejecutado de forma determinista en Python sin enviar NIFs, nombres ni salarios de trabajadores a modelos de IA externos."),
         ("Revisión profesional obligatoria",
@@ -2070,13 +2562,13 @@ def ejecutar_area_personal(
         c2 = ws_res.cell(row=idx_n, column=2, value=txt)
         c1.font, c2.font = f_bold, f_norm
         c2.alignment = Alignment(wrap_text=True, vertical="center")
-        ws_res.row_dimensions[idx_n].height = 34
+        ws_res.row_dimensions[idx_n].height = 36
         for ci in range(1, 8):
             ws_res.cell(row=idx_n, column=ci).border = borde
             if idx_n % 2 == 0:
                 ws_res.cell(row=idx_n, column=ci).fill = fill_marfil
 
-    _auto_ancho(ws_res, {"A": 26, "B": 42, "C": 50, "D": 18, "E": 14, "F": 34, "G": 26})
+    _auto_ancho(ws_res, {"A": 26, "B": 42, "C": 52, "D": 18, "E": 14, "F": 36, "G": 26})
 
     # ==========================================================================
     # PESTAÑA 6: Trazabilidad Fuentes y Movs
@@ -2084,7 +2576,7 @@ def ejecutar_area_personal(
     ws_tr = wb.create_sheet(title="Trazabilidad Fuentes")
     _banner(
         ws_tr,
-        f"TRAZABILIDAD DOCUMENTAL Y MOVIMIENTOS CONTABLES UTILIZADOS — {cliente.upper()} ({anio_n})",
+        f"TRAZABILIDAD DOCUMENTAL Y MOVIMIENTOS CONTABLES UTILIZADOS — {cliente.upper()} ({rango_ej_txt})",
         "Inventario exacto de documentos procesados y detalle de apuntes de las cuentas 640, 641, 642, 476, 465 y 4751 (trabajadores) utilizados en los cálculos.",
         8,
     )
@@ -2094,24 +2586,32 @@ def ejecutar_area_personal(
     _estilo_hdr(ws_tr, 5, ["Tipo de documento", "Archivo procesado", "Dato principal extraído", "Pruebas que alimenta"])
 
     inv_docs = [
-        ("Diario Contable N", diario_n_nom, f"{len(apuntes_n):,} apuntes | Ejercicio {anio_n} | Cierre excl.: {sorted(cierre_ids_n)}", "P01, P02, P03, P04, P05"),
+        ("Diario Contable N", diario_n_nom, f"{len(apuntes_n):,} apuntes | {rango_ej_txt} | Cierre excl.: {sorted(cierre_ids_n)}", "P01, P02, P03, P04, P05"),
     ]
     if info_n1:
-        inv_docs.append(("Diario Contable N-1", info_n1["archivo"], f"640={_fmt_eur(info_n1['cta_640'])} | 642={_fmt_eur(info_n1['cta_642'])}", "P02"))
-    if nom_anual:
-        inv_docs.append(("Resumen Nóminas Anual", nom_anual["archivo"], f"Bruto={_fmt_eur(nom_anual['bruto'])} | SS Emp={_fmt_eur(nom_anual['ss_empresa'])} | IRPF={_fmt_eur(nom_anual['irpf'])}", "P01, P05"))
-    inv_docs.append(("Resúmenes Nóminas Mensuales", f"{len(nom_mes)} archivos (.xls/.xlsx)", f"Suma Bruto 12 meses = {_fmt_eur(tot_bruto_mens)}", "P01, P03, P04, P05"))
+        inv_docs.append(("Diario Contable N-1", info_n1["archivo"], f"640={_fmt_eur(info_n1['cta_640'])} | 642={_fmt_eur(info_n1['cta_642'])} | 641={_fmt_eur(info_n1['cta_641'])} | 649={_fmt_eur(info_n1.get('cta_649', 0.0))}", "P02"))
+    for res_an in resumenes_anuales_ok:
+        per_s = f" [{res_an['periodo']}]" if res_an.get("periodo") else ""
+        inv_docs.append(("Resumen Nóminas Anual", f"{res_an['archivo']} (hoja '{res_an.get('hoja','')}')", f"Bruto={_fmt_eur(res_an['bruto'])} | SS Emp={_fmt_eur(res_an['ss_empresa'])} | IRPF={_fmt_eur(res_an['irpf'])}{per_s}", "P01, P05"))
+    if fichas_procesadas:
+        inv_docs.append(("Fichas Históricas Mensuales", ", ".join(f"{n} ({m}m)" for n, _, m in fichas_procesadas), f"Desglose mensual 12 meses = {_fmt_eur(tot_bruto_mens)}", "P01, P03, P04, P05"))
+    else:
+        inv_docs.append(("Resúmenes Nóminas Mensuales", f"{len(nom_mes)} archivos (.xls/.xlsx)", f"Suma Bruto 12 meses = {_fmt_eur(tot_bruto_mens)}", "P01, P03, P04, P05"))
     if m190:
         inv_docs.append(("Modelo 190", m190["archivo"], f"Just. {m190['justificante']} | Cas.02={_fmt_eur(m190['casilla_02'])} | Trabajo(A+E+L)={_fmt_eur(m190['trabajo_perc'])}", "P01"))
-    inv_docs.append(("Modelos 111", f"{len(m111_mes)} archivos PDF", f"Suma Trabajo [03+06] = {_fmt_eur(tot_irpf_111)}", "P05"))
+    elif es_partido:
+        inv_docs.append(("Modelo 190", "No aplica (ejercicio partido)", "Ejercicio distinto de año natural (01/01–31/12)", "P01 (N/A)"))
+    n_111_ok = len(m111_trim) if es_mod111_trimestral else len(m111_mes)
+    inv_docs.append((f"Modelos 111 ({'Trimestrales' if es_mod111_trimestral else 'Mensuales'})", f"{n_111_ok} archivos PDF", f"Suma Trabajo [03+06] = {_fmt_eur(tot_irpf_111)}", "P05"))
     inv_docs.append(("RLC Seguridad Social", f"{len(rlc_mes)} archivo(s) PDF (faltan {p03_rlc_faltantes} meses)",
                      ", ".join(f"Mes {k:02d}: {_fmt_eur(v['importe'])}" for k, v in sorted(rlc_mes.items()) if v["importe"] is not None) or "Sin RLC", "P03"))
     for an_pm, d_pm in sorted(pm_por_anio.items()):
         pm_txt = f"{d_pm['plantilla_media']:.2f} empleados" if d_pm.get("plantilla_media") is not None else "No localizado"
-        inv_docs.append((f"Plantilla Media {an_pm}", d_pm["archivo"], f"Plantilla media = {pm_txt}", "P02"))
+        per_pm = f" ({d_pm['periodo']})" if d_pm.get("periodo") else ""
+        inv_docs.append((f"Plantilla Media {an_pm}", d_pm["archivo"], f"Plantilla media = {pm_txt}{per_pm}", "P02"))
     if convenio:
         inc_txt = f"{convenio['incremento_pct']:.2f} %" if convenio.get("incremento_pct") is not None else "No localizado para este ejercicio"
-        inv_docs.append(("Convenio Colectivo", convenio["archivo"], f"{convenio['denominacion']} ({convenio['cve']}) | Inc. {anio_n} = {inc_txt}", "P02"))
+        inv_docs.append(("Convenio Colectivo", convenio["archivo"], f"{convenio['denominacion']} | Inc. = {inc_txt}", "P02"))
     for tipo_av, arch_av, msg_av in avisos_lectura:
         inv_docs.append((f"Aviso: {tipo_av}", arch_av, msg_av[:160], "Revisar formato archivo"))
 
@@ -2163,6 +2663,8 @@ def ejecutar_area_personal(
         "nombre_archivo": nombre_salida,
         "cliente": cliente,
         "anio": anio_n,
+        "es_ejercicio_partido": es_partido,
+        "rango_ejercicio": rango_ej_txt,
         "p01_bruto_nominas": bruto_anual_ref,
         "p01_cta_640": tot_640_n,
         "p01_cta_641": tot_641_n,
@@ -2182,9 +2684,11 @@ def ejecutar_area_personal(
         "p03_rlcs_presentes": len(rlc_mes),
         "p03_rlcs_faltantes": p03_rlc_faltantes,
         "p03_dif_476_anual": dif_p03_476,
-        "p03_dif_rlc_dic": dif_p03_rlc_dic,
+        "p03_dif_rlc_dic": dif_p03_rlc_ult,
+        "p03_dif_rlc_ult": dif_p03_rlc_ult,
         "p04_dif_liq_anual": dif_p04_liq_anual,
         "p04_saldo_31_12_465": round(saldo_fin_465_nom + saldo_fin_465_emb, 2),
+        "p05_modo_111": "trimestral" if es_mod111_trimestral else "mensual",
         "p05_meses_con_diferencia": p05_con_dif,
         "p05_irpf_anual": irpf_anual_nom,
     }
@@ -2209,17 +2713,21 @@ def ejecutar_area_personal_desde_archivos(lista_archivos, cliente="Cliente"):
     SharePoint o disco: [(bytes, nombre_archivo, carpeta_origen_opcional), ...]
     y ejecuta las 5 pruebas integradas del Área de Personal (P01 a P05).
 
-    POR QUÉ DETECCIÓN INTELIGENTE DE DIARIOS N Y N-1:
-    Cada cliente de Verum nombra sus diarios de forma distinta ('Diario 2024.xlsx' /
-    'Diario 2025.xlsx', o 'Diario ejercicio anterior.xlsx' / 'Diario actual.xlsx').
-    Clasificando por el año real detectado en los asientos/nombre garantizamos que
-    funcione con cualquiera de los 253 clientes sin pedir nombres fijos.
+    POR QUÉ CLASIFICACIÓN INDEPENDIENTE DE LA SUBCARPETA:
+    En producción el flujo de n8n empaqueta los archivos de SharePoint de forma plana
+    (sin enviar el nombre de la subcarpeta). Por ello toda clasificación (diarios,
+    resúmenes anuales, fichas históricas .xlt, mensuales, Mod. 111 trimestral/mensual,
+    Mod. 190, RLCs, plantillas medias y convenio) se resuelve desde el propio nombre
+    del archivo y su contenido, y desduplica copias .xls/.xlsx con el mismo nombre base
+    (ej. 'RESUMEN ... 2025.xls' y 'RESUMEN ... 2025.xlsx') para no duplicar importes.
     """
     archivos_dict = {
         "diario_n": None,
         "diario_n1": None,
         "nomina_anual": None,
+        "nominas_anuales": [],
         "nominas_mensuales": [],
+        "fichas_historicas": [],
         "modelo_190": None,
         "modelos_111": [],
         "rlcs": [],
@@ -2227,6 +2735,10 @@ def ejecutar_area_personal_desde_archivos(lista_archivos, cliente="Cliente"):
         "convenio": None,
     }
     candidatos_diario = []
+    # Deduplicación por nombre base sin extensión (evita sumar 2025.xls + 2025.xlsx dos veces)
+    anuales_por_stem = {}
+    fichas_por_stem = {}
+    mensuales_por_stem = {}
 
     # Palabras clave de papeles de trabajo o estados financieros ajenos a los ficheros fuente de Personal
     EXCLUIR_NOMBRES = (
@@ -2247,6 +2759,7 @@ def ejecutar_area_personal_desde_archivos(lista_archivos, cliente="Cliente"):
 
         fl = fn.lower()
         dl = str(rel_dir or "").lower()
+        stem = os.path.splitext(fl)[0].strip()
 
         # Ignoramos papeles de trabajo auxiliares, Balances, PyG y comprobaciones mezclados en las carpetas
         if any(k in fl for k in EXCLUIR_NOMBRES):
@@ -2264,20 +2777,38 @@ def ejecutar_area_personal_desde_archivos(lista_archivos, cliente="Cliente"):
             archivos_dict["plantillas_medias"].append((data, fn))
         elif ("convenio" in fl or "boe" in fl) and fl.endswith(".pdf"):
             archivos_dict["convenio"] = (data, fn)
-        elif ("anual" in fl or "anual" in dl) and fl.endswith((".xls", ".xlsx")) and any(
-            k in fl or k in dl for k in ("nomin", "nómin", "resumen", "coste", "salari", "trabaj")
+        elif fl.endswith(".xlt") or (
+            fl.endswith((".xls", ".xlsx")) and ("ficha" in fl or "histor" in fl)
         ):
-            # Si hay varios resúmenes anuales (ej. 2025 y 2026), conservamos el más reciente
-            prev = archivos_dict["nomina_anual"]
-            if prev is None or fn > prev[1]:
-                archivos_dict["nomina_anual"] = (data, fn)
+            # Fichas históricas mensuales acumuladas (ej. FichaHistorica 2025.xlt y 2026.xlt)
+            if stem not in fichas_por_stem or fl.endswith(".xlsx"):
+                fichas_por_stem[stem] = (data, fn)
         elif fl.endswith((".xls", ".xlsx")) and (
-            any(k in fl for k in ("nomin", "nómin", "resumen", "coste"))
-            or any(k in dl for k in ("nomina", "nómina", "mensual"))
+            any(k in fl or k in dl for k in ("nomin", "nómin", "resumen", "coste", "salari", "trabaj"))
+            or "mensual" in dl
+            or _detectar_mes_nombre_archivo(fn) is not None
         ):
-            archivos_dict["nominas_mensuales"].append((data, fn))
+            mes_en_nombre = _detectar_mes_nombre_archivo(fn)
+            es_anual_explicito = ("anual" in fl or "anual" in dl)
+            if mes_en_nombre is not None and not es_anual_explicito:
+                if stem not in mensuales_por_stem or fl.endswith(".xlsx"):
+                    mensuales_por_stem[stem] = (data, fn)
+            elif es_anual_explicito or any(k in fl for k in ("resumen", "nomin", "nómin", "coste")):
+                # Resumen anual o parcial de año natural (ej. 2025.xls + 2026.xls en ejercicios partidos)
+                if stem not in anuales_por_stem or fl.endswith(".xlsx"):
+                    anuales_por_stem[stem] = (data, fn)
+            else:
+                if stem not in mensuales_por_stem or fl.endswith(".xlsx"):
+                    mensuales_por_stem[stem] = (data, fn)
         elif fl.endswith(".xlsx") and "diario" in dl and "copia" not in fl:
             candidatos_diario.append((data, fn))
+
+    # Consolidamos listas ordenadas y desduplicadas
+    archivos_dict["nominas_anuales"] = [anuales_por_stem[k] for k in sorted(anuales_por_stem.keys())]
+    if len(archivos_dict["nominas_anuales"]) == 1:
+        archivos_dict["nomina_anual"] = archivos_dict["nominas_anuales"][0]
+    archivos_dict["fichas_historicas"] = [fichas_por_stem[k] for k in sorted(fichas_por_stem.keys())]
+    archivos_dict["nominas_mensuales"] = [mensuales_por_stem[k] for k in sorted(mensuales_por_stem.keys())]
 
     # Resolución automática y desduplicación de Diario N (más reciente) y Diario N-1 (ejercicio anterior)
     # POR QUÉ DESDUPLICAMOS: En carpetas reales suele haber 'E Diario 2025_26.xlsx' y 'E Diario 2025_26 copia.xlsx';

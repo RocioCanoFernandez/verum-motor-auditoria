@@ -58,7 +58,7 @@ _registro_accesos: deque = deque(maxlen=500)
 
 app = FastAPI(
     title="SeviAI - Motor de Auditoría Verum Auditores",
-    version="2.2.1",
+    version="2.3.0",
     description="Motor determinista + IA para automatización de pruebas de auditoría conectado a SharePoint vía n8n.",
 )
 
@@ -249,7 +249,7 @@ async def _recolectar_archivos_sharepoint(client, carpetas_ids, max_profundidad=
             al = aname.lower()
             if not aid or aid in vistos_ids:
                 continue
-            if not al.endswith((".xlsx", ".xls", ".pdf")):
+            if not al.endswith((".xlsx", ".xls", ".xlt", ".pdf")):
                 continue
             if _es_archivo_resultado_previo(aname) or al.startswith(("deuda_financiera_", "resultado_")):
                 continue

@@ -73,8 +73,11 @@ def _detectar_mapa_columnas(cabeceras):
     """
     Mapea las columnas del Libro Diario buscando coincidencias semánticas en
     español e inglés para funcionar con cualquier ERP de los clientes de Verum.
+    Soporta también exportaciones 'DIARIO GENERAL' con columnas (Asiento,
+    Comentario, Descripción, Cuenta, Debe, Haber) y filas intercaladas 'Fecha: ...'.
     """
     mapa = {}
+    tiene_comentario = any("comentario" in str(raw or "").strip().lower() for raw in cabeceras)
     for idx, raw in enumerate(cabeceras):
         hl = str(raw or "").strip().lower()
         if not hl:
@@ -86,11 +89,11 @@ def _detectar_mapa_columnas(cabeceras):
             if "asiento" not in mapa:
                 mapa["asiento"] = idx
         elif any(w in hl for w in ("nombre", "título", "titulo", "denominaci")) or (
-            "descripci" in hl and any(c in hl for c in ("cuenta", "subcuenta", "cta"))
+            "descripci" in hl and (any(c in hl for c in ("cuenta", "subcuenta", "cta")) or tiene_comentario)
         ):
             if "nom" not in mapa:
                 mapa["nom"] = idx
-        elif "descripci" in hl or "concepto" in hl or "glosa" in hl or "detalle" in hl:
+        elif "comentario" in hl or "descripci" in hl or "concepto" in hl or "glosa" in hl or "detalle" in hl:
             if "desc" not in mapa:
                 mapa["desc"] = idx
         elif "documento" in hl or "referencia" in hl or "factura" in hl or "doc" == hl:
@@ -111,6 +114,24 @@ def _detectar_mapa_columnas(cabeceras):
             if "importe" not in mapa:
                 mapa["importe"] = idx
     return mapa
+
+
+def _extraer_fecha_cabecera_bloque(fila):
+    """Detecta filas separadoras tipo 'Fecha: 01/10/2025' en diarios sin columna Fecha."""
+    for v in fila[:4]:
+        if v is None:
+            continue
+        s = str(v).strip()
+        if not s:
+            continue
+        sl = s.lower()
+        if sl.startswith("fecha"):
+            # Extraemos la fecha tras 'Fecha:' o 'Fecha '
+            resto = s.split(":", 1)[1].strip() if ":" in s else s[5:].strip()
+            dt = _parsear_fecha(resto)
+            if dt is not None:
+                return dt
+    return None
 
 
 def cargar_diario_desde_fuente(fuente, nombre_archivo="diario.xlsx"):
@@ -166,11 +187,19 @@ def cargar_diario_desde_fuente(fuente, nombre_archivo="diario.xlsx"):
     tiene_desc = "desc" in mapa
     tiene_nom = "nom" in mapa
     tiene_fecha = "fecha" in mapa
+    fecha_bloque = None
 
     for fila_excel, r in enumerate(it, start=fila_header + 1):
         if not r or all(v is None or str(v).strip() == "" for v in r):
             lineas_vacias += 1
             continue
+
+        # En Diarios Generales sin columna Fecha, las fechas vienen en filas separadoras 'Fecha: DD/MM/YYYY'
+        if not tiene_fecha:
+            dt_blk = _extraer_fecha_cabecera_bloque(r)
+            if dt_blk is not None:
+                fecha_bloque = dt_blk
+                continue
 
         cta_idx = mapa["cta"]
         if cta_idx >= len(r) or r[cta_idx] is None or str(r[cta_idx]).strip() == "":
@@ -187,8 +216,8 @@ def cargar_diario_desde_fuente(fuente, nombre_archivo="diario.xlsx"):
         if not cta or not cta[0].isdigit():
             continue
 
-        nom = str(r[mapa["nom"]] or "").strip() if (tiene_nom and mapa["nom"] < len(r)) else ""
-        desc = str(r[mapa["desc"]] or "").strip() if (tiene_desc and mapa["desc"] < len(r)) else ""
+        nom = str(r[mapa["nom"]] or "").strip().strip("\t") if (tiene_nom and mapa["nom"] < len(r)) else ""
+        desc = str(r[mapa["desc"]] or "").strip().strip("\t") if (tiene_desc and mapa["desc"] < len(r)) else ""
         doc = str(r[mapa["doc"]] or "").strip() if (tiene_doc and mapa["doc"] < len(r)) else ""
 
         if tiene_asiento and mapa["asiento"] < len(r):
@@ -200,7 +229,7 @@ def cargar_diario_desde_fuente(fuente, nombre_archivo="diario.xlsx"):
         else:
             asiento = fila_excel
 
-        fecha = _parsear_fecha(r[mapa["fecha"]]) if (tiene_fecha and mapa["fecha"] < len(r)) else None
+        fecha = _parsear_fecha(r[mapa["fecha"]]) if (tiene_fecha and mapa["fecha"] < len(r)) else fecha_bloque
         if fecha:
             anios_counter[fecha.year] += 1
 
@@ -218,7 +247,7 @@ def cargar_diario_desde_fuente(fuente, nombre_archivo="diario.xlsx"):
             importes_negativos += 1
 
         es_apertura = (
-            (str(asiento).strip() == "1" and (fecha is None or (fecha.month == 1 and fecha.day == 1)))
+            (str(asiento).strip() == "1" and (fecha is None or fecha.day == 1))
             or ("apertura" in desc.lower())
         )
 
@@ -244,20 +273,28 @@ def cargar_diario_desde_fuente(fuente, nombre_archivo="diario.xlsx"):
     if not apuntes:
         raise ValueError(f"El archivo '{nombre_archivo}' no contiene apuntes contables válidos.")
 
-    anio_detectado = anios_counter.most_common(1)[0][0] if anios_counter else datetime.date.today().year
     fechas_validas = [x["fecha"] for x in apuntes if x["fecha"] is not None]
-    fechas_fuera_rango = sum(1 for f in fechas_validas if f.year != anio_detectado)
+    fecha_min = min(fechas_validas) if fechas_validas else datetime.date(datetime.date.today().year, 1, 1)
+    fecha_max = max(fechas_validas) if fechas_validas else datetime.date(datetime.date.today().year, 12, 31)
+    es_partido = (fecha_min.year != fecha_max.year) or not (fecha_min.month == 1 and fecha_max.month == 12)
+    # En ejercicios partidos (ej. 01/10/2025 a 30/09/2026) el ejercicio contable es el año de cierre (2026)
+    anio_detectado = fecha_max.year if fechas_validas else (
+        anios_counter.most_common(1)[0][0] if anios_counter else datetime.date.today().year
+    )
+    fechas_fuera_rango = sum(1 for f in fechas_validas if f < fecha_min or f > fecha_max)
 
-    # Rellenamos año y fecha por defecto si algún apunte vino sin fecha
+    # Rellenamos año real de cada apunte y fecha por defecto si algún apunte vino sin fecha
     for x in apuntes:
-        x["anio"] = anio_detectado
         if x["fecha"] is None:
-            x["fecha"] = datetime.date(anio_detectado, 1, 1)
+            x["fecha"] = fecha_min
+            x["mes"] = fecha_min.month
+        x["anio"] = x["fecha"].year
 
     meta = {
         "archivo": nombre_archivo,
         "hoja": nombre_hoja,
         "anio": anio_detectado,
+        "es_partido": es_partido,
         "cabeceras": cabeceras,
         "total_lineas": len(apuntes),
         "lineas_vacias": lineas_vacias,
@@ -266,7 +303,7 @@ def cargar_diario_desde_fuente(fuente, nombre_archivo="diario.xlsx"):
         "fechas_fuera_rango": fechas_fuera_rango,
         "total_debe": round(sum(x["debe"] for x in apuntes), 2),
         "total_haber": round(sum(x["haber"] for x in apuntes), 2),
-        "fecha_min": min(fechas_validas) if fechas_validas else datetime.date(anio_detectado, 1, 1),
-        "fecha_max": max(fechas_validas) if fechas_validas else datetime.date(anio_detectado, 12, 31),
+        "fecha_min": fecha_min,
+        "fecha_max": fecha_max,
     }
     return apuntes, meta

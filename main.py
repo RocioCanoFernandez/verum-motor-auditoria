@@ -37,6 +37,9 @@ from motores.area_personal import (
     _es_archivo_resultado_previo,
 )
 from motores.deuda_financiera import ejecutar_deuda_financiera_desde_archivos
+from motores.revision_ccaa import ejecutar_revision_ccaa_desde_archivos
+from motores.cdti_personal import ejecutar_cdti_desde_archivos
+from motores.circularizacion_cp01 import ejecutar_circularizacion_cp01_desde_archivos
 
 # Logger estructurado de auditoría y accesos (visible en tiempo real en logs de Easypanel)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -58,7 +61,7 @@ _registro_accesos: deque = deque(maxlen=500)
 
 app = FastAPI(
     title="SeviAI - Motor de Auditoría Verum Auditores",
-    version="2.3.0",
+    version="2.5.0",
     description="Motor determinista + IA para automatización de pruebas de auditoría conectado a SharePoint vía n8n.",
 )
 
@@ -249,9 +252,11 @@ async def _recolectar_archivos_sharepoint(client, carpetas_ids, max_profundidad=
             al = aname.lower()
             if not aid or aid in vistos_ids:
                 continue
-            if not al.endswith((".xlsx", ".xls", ".xlt", ".pdf")):
+            if not al.endswith((".xlsx", ".xls", ".xlt", ".pdf", ".docx", ".jpg", ".jpeg", ".png")):
                 continue
-            if _es_archivo_resultado_previo(aname) or al.startswith(("deuda_financiera_", "resultado_")):
+            if _es_archivo_resultado_previo(aname) or al.startswith((
+                "deuda_financiera_", "revision_ccaa_", "cdti_personal_", "circularizacion_cp01_", "resultado_"
+            )):
                 continue
             vistos_ids.add(aid)
             archivos_encontrados.append({"id": aid, "name": aname, "subcarpeta": ruta_rel})
@@ -292,16 +297,23 @@ async def lanzar_prueba_via_n8n(request: Request, x_lanzador_pin: str | None = H
     try:
         # Timeout de 7 minutos porque procesar diarios + múltiples PDFs escaneados con OpenAI Vision puede tardar 40-150s
         async with httpx.AsyncClient(timeout=420.0) as client:
-            # Si es Área de Personal o Deuda Financiera por carpetas, recolectamos todos los archivos y subcarpetas
+            # Si es prueba multidocumento por carpetas, recolectamos todos los archivos y subcarpetas
             tarea_sol = payload.get("tarea")
-            if tarea_sol in ("area_personal", "deuda_financiera") and payload.get("carpetas_origen"):
+            if tarea_sol in ("area_personal", "deuda_financiera", "revision_ccaa", "cdti_personal", "circularizacion_cp01") and payload.get("carpetas_origen"):
                 carpetas_ids = [cid for cid in payload["carpetas_origen"] if cid]
                 archivos_rec = await _recolectar_archivos_sharepoint(client, carpetas_ids, max_profundidad=2)
                 if not archivos_rec:
-                    etiqueta = "Área de Personal" if tarea_sol == "area_personal" else "Deuda Financiera (DF01)"
+                    etiquetas = {
+                        "area_personal": "Área de Personal",
+                        "deuda_financiera": "Deuda Financiera (DF01)",
+                        "revision_ccaa": "Revisión CCAA (Omisiones en Memoria)",
+                        "cdti_personal": "Subvenciones CDTI (Personal)",
+                        "circularizacion_cp01": "Circularización Clientes/Proveedores (CP01)",
+                    }
+                    etiqueta = etiquetas.get(tarea_sol, tarea_sol)
                     raise HTTPException(
                         status_code=400,
-                        detail=f"No se encontraron archivos válidos (.xlsx, .xls o .pdf) en las carpetas seleccionadas para {etiqueta}.",
+                        detail=f"No se encontraron archivos válidos (.xlsx, .xls, .xlt, .pdf, .docx o imagen) en las carpetas seleccionadas para {etiqueta}.",
                     )
                 payload["archivos"] = archivos_rec
 
@@ -444,6 +456,21 @@ async def endpoint_ejecutar_desde_urls(
             )
         elif tarea == "deuda_financiera":
             excel_bytes, resumen = ejecutar_deuda_financiera_desde_archivos(
+                descargados,
+                cliente=cliente,
+            )
+        elif tarea == "revision_ccaa":
+            excel_bytes, resumen = ejecutar_revision_ccaa_desde_archivos(
+                descargados,
+                cliente=cliente,
+            )
+        elif tarea == "cdti_personal":
+            excel_bytes, resumen = ejecutar_cdti_desde_archivos(
+                descargados,
+                cliente=cliente,
+            )
+        elif tarea == "circularizacion_cp01":
+            excel_bytes, resumen = ejecutar_circularizacion_cp01_desde_archivos(
                 descargados,
                 cliente=cliente,
             )

@@ -33,6 +33,7 @@ REGLAS ESTRICTAS (HOJA '04 Reglas' DE VERUM):
 import io
 import os
 import re
+import json
 import datetime
 import unicodedata
 from collections import defaultdict
@@ -624,6 +625,287 @@ def _parsear_parte_horario_excel(contenido_bytes, nombre_archivo):
     return partes
 
 
+def _llamar_openai_cdti_json(mensajes, modelo="gpt-4o-mini"):
+    """Invoca OpenAI en JSON estricto SOLO si existe OPENAI_API_KEY (para D02/D12 de formato no estándar)."""
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        return None
+    try:
+        from openai import OpenAI
+        client = OpenAI(api_key=api_key, timeout=90.0)
+        resp = client.chat.completions.create(
+            model=modelo,
+            response_format={"type": "json_object"},
+            temperature=0.0,
+            messages=mensajes,
+        )
+        return json.loads(resp.choices[0].message.content or "{}")
+    except Exception:
+        return None
+
+
+def _parsear_memoria_economica_d02(contenido_bytes, nombre_archivo, trabajadores):
+    """
+    Extrae de la Memoria Económica de Personal CDTI (D02 — PDF oficial CDTI o Excel)
+    los importes declarados por (dni, anio): bruto_declarado, ss_declarada, horas_declaradas.
+    POR QUÉ SOPORTAMOS PDF Y EXCEL: Félix confirmó que la Memoria Económica CDTI se
+    genera habitualmente en PDF desde la plataforma del CDTI.
+    """
+    resultado = {}  # (dni, anio) -> {bruto, ss, horas, ref}
+    nl = nombre_archivo.lower()
+
+    if nl.endswith((".xlsx", ".xls")):
+        wb = openpyxl.load_workbook(io.BytesIO(contenido_bytes), data_only=True, read_only=True)
+        for sh_name in wb.sheetnames:
+            ws = wb[sh_name]
+            filas = [list(r) for r in ws.iter_rows(values_only=True)]
+            if not filas:
+                continue
+            hdr_idx, col_map = None, {}
+            for ri, row in enumerate(filas[:25]):
+                low = [_norm_txt(c) for c in row]
+                if any("nif" in x or "dni" in x or "trabajador" in x or "nombre" in x for x in low) and any(
+                    "bruto" in x or "salario" in x or "retribuc" in x or "horas" in x or "seg" in x for x in low
+                ):
+                    hdr_idx = ri
+                    for ci, x in enumerate(low):
+                        if "nif" in x or "dni" in x:
+                            col_map["dni"] = ci
+                        elif "trabajador" in x or "nombre" in x or "apellid" in x:
+                            col_map["nombre"] = ci
+                        elif "ano" in x or "ejercic" in x:
+                            col_map["anio"] = ci
+                        elif "bruto" in x or "salario" in x or "retribuc" in x:
+                            col_map.setdefault("bruto", ci)
+                        elif "seg" in x or "s.s" in x or "cuota" in x or "ss" == x:
+                            col_map.setdefault("ss", ci)
+                        elif "hora" in x:
+                            col_map.setdefault("horas", ci)
+                    break
+            if hdr_idx is None:
+                continue
+            m_an_sh = re.search(r"(20\d{2})", sh_name + " " + nombre_archivo)
+            anio_def = int(m_an_sh.group(1)) if m_an_sh else None
+            for ri in range(hdr_idx + 1, len(filas)):
+                row = filas[ri]
+                dni_raw = str(row[col_map["dni"]]).strip().upper() if "dni" in col_map and col_map["dni"] < len(row) and row[col_map["dni"]] else ""
+                nom_raw = str(row[col_map["nombre"]]).strip() if "nombre" in col_map and col_map["nombre"] < len(row) and row[col_map["nombre"]] else ""
+                dni = re.sub(r"[^A-Z0-9]", "", dni_raw) if dni_raw else (_emparejar_nombre_a_dni(nom_raw, trabajadores) or "")
+                if not dni or (trabajadores and dni not in trabajadores):
+                    dni_m = _emparejar_nombre_a_dni(nom_raw, trabajadores)
+                    if dni_m:
+                        dni = dni_m
+                if not dni:
+                    continue
+                anio = anio_def
+                if "anio" in col_map and col_map["anio"] < len(row) and row[col_map["anio"]]:
+                    ma = re.search(r"(20\d{2})", str(row[col_map["anio"]]))
+                    if ma:
+                        anio = int(ma.group(1))
+                if not anio:
+                    continue
+                bruto = round(_parse_es_num(row[col_map["bruto"]]), 2) if "bruto" in col_map and col_map["bruto"] < len(row) else None
+                ss = round(_parse_es_num(row[col_map["ss"]]), 2) if "ss" in col_map and col_map["ss"] < len(row) else None
+                horas = round(_parse_es_num(row[col_map["horas"]]), 2) if "horas" in col_map and col_map["horas"] < len(row) else None
+                if any(v and v > 0 for v in (bruto, ss, horas)):
+                    resultado[(dni, anio)] = {
+                        "bruto": bruto, "ss": ss, "horas": horas,
+                        "ref": f"{nombre_archivo} ({sh_name} f.{ri+1})",
+                    }
+        wb.close()
+        return resultado
+
+    # Lectura de Memoria Económica CDTI en PDF
+    doc = pymupdf.open(stream=contenido_bytes, filetype="pdf")
+    full_txt = "\n".join(f"--- PAG {i+1} ---\n" + pg.get_text("text") for i, pg in enumerate(doc))
+    doc.close()
+
+    # Intento 1 (determinista): localizar NIFs/DNIs conocidos y números de la línea o bloque cercano
+    m_an_doc = re.findall(r"\b(202[3-9])\b", full_txt[:2500])
+    anio_def = int(m_an_doc[0]) if m_an_doc else None
+
+    for dni, w in trabajadores.items():
+        # Buscamos ocurrencias del DNI en el PDF
+        for m_d in re.finditer(re.escape(dni), full_txt.upper()):
+            frag = full_txt[max(0, m_d.start() - 120):min(len(full_txt), m_d.end() + 450)]
+            m_a = re.search(r"\b(202[3-9])\b", frag)
+            anio = int(m_a.group(1)) if m_a else anio_def
+            if not anio:
+                continue
+            nums = [_parse_es_num(x) for x in re.findall(r"\b(\d{1,3}(?:\.\d{3})*,\d{2})\b", frag)]
+            if len(nums) >= 2:
+                # Heurística conservadora solo si hay tabla clara; si hay OpenAI se refina abajo
+                resultado.setdefault((dni, anio), {
+                    "bruto": nums[0], "ss": nums[1], "horas": None,
+                    "ref": f"{nombre_archivo} (PDF determinista)",
+                })
+
+    # Intento 2 (si hay API OpenAI y es PDF): estructuración exacta de tabla de Memoria Económica CDTI
+    if not resultado or any(v["horas"] is None for v in resultado.values()):
+        catalogo_trab = "\n".join(f"- {d}: {w['nombre']}" for d, w in sorted(trabajadores.items()))
+        resp = _llamar_openai_cdti_json([
+            {
+                "role": "system",
+                "content": (
+                    "Extrae únicamente los datos declarados por trabajador y año de la Memoria Económica "
+                    "de Personal CDTI (PDF). Devuelve JSON estricto con clave 'registros': lista de objetos "
+                    "{dni, nombre, anio (int), bruto_declarado (float|null), ss_declarada (float|null), "
+                    "horas_declaradas (float|null), pagina (int)}. No inventes ni recalcules nada."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"TRABAJADORES CONOCIDOS:\n{catalogo_trab}\n\nTEXTO PDF ({nombre_archivo}):\n{full_txt[:45000]}",
+            },
+        ])
+        if resp and isinstance(resp.get("registros"), list):
+            for reg in resp["registros"]:
+                if not isinstance(reg, dict):
+                    continue
+                dni = re.sub(r"[^A-Z0-9]", "", str(reg.get("dni") or "").upper())
+                if dni not in trabajadores and reg.get("nombre"):
+                    dni = _emparejar_nombre_a_dni(reg["nombre"], trabajadores) or dni
+                anio = int(reg["anio"]) if reg.get("anio") else anio_def
+                if not dni or not anio:
+                    continue
+                resultado[(dni, anio)] = {
+                    "bruto": round(float(reg["bruto_declarado"]), 2) if reg.get("bruto_declarado") is not None else None,
+                    "ss": round(float(reg["ss_declarada"]), 2) if reg.get("ss_declarada") is not None else None,
+                    "horas": round(float(reg["horas_declaradas"]), 2) if reg.get("horas_declaradas") is not None else None,
+                    "ref": f"{nombre_archivo} p.{reg.get('pagina', '?')}",
+                }
+
+    return resultado
+
+
+def _parsear_pagos_bancarios_d12(contenido_bytes, nombre_archivo, trabajadores):
+    """
+    Extrae pagos de nóminas (D12: remesas SEPA, cargos o certificados bancarios en PDF/Excel)
+    agrupados por (dni, anio, mes): importe_pagado, fecha_valor, ref.
+    """
+    pagos = {}  # (dni, anio, mes) -> {importe, fecha, ref}
+    nl = nombre_archivo.lower()
+
+    if nl.endswith((".xlsx", ".xls")):
+        wb = openpyxl.load_workbook(io.BytesIO(contenido_bytes), data_only=True, read_only=True)
+        for sh_name in wb.sheetnames:
+            ws = wb[sh_name]
+            filas = [list(r) for r in ws.iter_rows(values_only=True)]
+            hdr_idx, col_map = None, {}
+            for ri, row in enumerate(filas[:25]):
+                low = [_norm_txt(c) for c in row]
+                if any("importe" in x or "liquido" in x or "pago" in x for x in low) and any(
+                    "nombre" in x or "beneficiario" in x or "trabajador" in x or "nif" in x or "dni" in x for x in low
+                ):
+                    hdr_idx = ri
+                    for ci, x in enumerate(low):
+                        if "nif" in x or "dni" in x:
+                            col_map["dni"] = ci
+                        elif "beneficiario" in x or "trabajador" in x or "nombre" in x:
+                            col_map["nombre"] = ci
+                        elif "fecha" in x:
+                            col_map.setdefault("fecha", ci)
+                        elif "importe" in x or "liquido" in x or "pago" in x:
+                            col_map.setdefault("importe", ci)
+                    break
+            if hdr_idx is None:
+                continue
+            for ri in range(hdr_idx + 1, len(filas)):
+                row = filas[ri]
+                nom_raw = str(row[col_map["nombre"]]).strip() if "nombre" in col_map and col_map["nombre"] < len(row) and row[col_map["nombre"]] else ""
+                dni_raw = str(row[col_map["dni"]]).strip().upper() if "dni" in col_map and col_map["dni"] < len(row) and row[col_map["dni"]] else ""
+                dni = re.sub(r"[^A-Z0-9]", "", dni_raw) if dni_raw else (_emparejar_nombre_a_dni(nom_raw, trabajadores) or "")
+                if not dni or (trabajadores and dni not in trabajadores):
+                    dni = _emparejar_nombre_a_dni(nom_raw, trabajadores) or ""
+                if not dni:
+                    continue
+                imp = round(abs(_parse_es_num(row[col_map["importe"]])), 2) if "importe" in col_map and col_map["importe"] < len(row) else 0.0
+                if imp < 0.01:
+                    continue
+                f_raw = row[col_map["fecha"]] if "fecha" in col_map and col_map["fecha"] < len(row) else ""
+                if isinstance(f_raw, (datetime.datetime, datetime.date)):
+                    f_str = f_raw.strftime("%d/%m/%Y")
+                    anio_p, mes_p = f_raw.year, f_raw.month
+                else:
+                    mf = re.search(r"(\d{1,2})[./-](\d{1,2})[./-](20\d{2})", str(f_raw))
+                    if not mf:
+                        continue
+                    anio_p, mes_p = int(mf.group(3)), int(mf.group(2))
+                    f_str = f"{int(mf.group(1)):02d}/{mes_p:02d}/{anio_p}"
+                k = (dni, anio_p, mes_p)
+                if k in pagos:
+                    pagos[k]["importe"] = round(pagos[k]["importe"] + imp, 2)
+                else:
+                    pagos[k] = {"importe": imp, "fecha": f_str, "ref": f"{nombre_archivo} ({sh_name} f.{ri+1})"}
+        wb.close()
+        return pagos
+
+    # PDF de remesa / certificado bancario
+    doc = pymupdf.open(stream=contenido_bytes, filetype="pdf")
+    full_txt = "\n".join(f"--- PAG {i+1} ---\n" + pg.get_text("text") for i, pg in enumerate(doc))
+    doc.close()
+
+    # Extracción determinista línea a línea (beneficiario/DNI + fecha + importe)
+    for ln in full_txt.splitlines():
+        if not ln.strip():
+            continue
+        mf = re.search(r"\b(\d{1,2})[./-](\d{1,2})[./-](20\d{2})\b", ln)
+        mi = re.findall(r"\b(\d{1,3}(?:\.\d{3})*,\d{2})\b", ln)
+        if not mi:
+            continue
+        dni_hit = None
+        for d, w in trabajadores.items():
+            if d in ln.upper() or (_norm_txt(w["nombre"].split()[0]) in _norm_txt(ln) and len(w["nombre"].split()) >= 2 and _norm_txt(w["nombre"].split()[1]) in _norm_txt(ln)):
+                dni_hit = d
+                break
+        if dni_hit and mf:
+            anio_p, mes_p = int(mf.group(3)), int(mf.group(2))
+            imp = round(abs(_parse_es_num(mi[-1])), 2)
+            k = (dni_hit, anio_p, mes_p)
+            if k in pagos:
+                pagos[k]["importe"] = round(pagos[k]["importe"] + imp, 2)
+            else:
+                pagos[k] = {"importe": imp, "fecha": mf.group(0), "ref": f"{nombre_archivo} (PDF)"}
+
+    # Complemento con OpenAI si es un certificado bancario con formato tabular complejo
+    if not pagos and full_txt.strip():
+        catalogo_trab = "\n".join(f"- {d}: {w['nombre']}" for d, w in sorted(trabajadores.items()))
+        resp = _llamar_openai_cdti_json([
+            {
+                "role": "system",
+                "content": (
+                    "Extrae los pagos de nóminas acreditados en este justificante/remesa/certificado bancario. "
+                    "Devuelve JSON estricto con clave 'pagos': lista de objetos "
+                    "{dni, nombre, anio_pago (int), mes_pago (int 1..12), importe (float), fecha_valor (DD/MM/YYYY), pagina (int)}."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"TRABAJADORES CONOCIDOS:\n{catalogo_trab}\n\nDOCUMENTO ({nombre_archivo}):\n{full_txt[:45000]}",
+            },
+        ])
+        if resp and isinstance(resp.get("pagos"), list):
+            for pg in resp["pagos"]:
+                if not isinstance(pg, dict) or not pg.get("importe"):
+                    continue
+                dni = re.sub(r"[^A-Z0-9]", "", str(pg.get("dni") or "").upper())
+                if dni not in trabajadores and pg.get("nombre"):
+                    dni = _emparejar_nombre_a_dni(pg["nombre"], trabajadores) or dni
+                if not dni or not pg.get("anio_pago") or not pg.get("mes_pago"):
+                    continue
+                k = (dni, int(pg["anio_pago"]), int(pg["mes_pago"]))
+                imp = round(abs(float(pg["importe"])), 2)
+                if k in pagos:
+                    pagos[k]["importe"] = round(pagos[k]["importe"] + imp, 2)
+                else:
+                    pagos[k] = {
+                        "importe": imp,
+                        "fecha": str(pg.get("fecha_valor") or ""),
+                        "ref": f"{nombre_archivo} p.{pg.get('pagina', '?')}",
+                    }
+    return pagos
+
+
 # ==============================================================================
 # 2. MOTOR PRINCIPAL DE CÁLCULO Y GENERACIÓN DEL EXCEL CDTI (P02, P03, P05, P09)
 # ==============================================================================
@@ -684,9 +966,17 @@ def ejecutar_cdti_personal(archivos_dict, cliente="Cliente"):
             proyectos_detectados.add(p["proyecto"])
         partes_por_clave[(dni, p["anio"])].append(p)
 
-    # Detectamos si se aportó Memoria Económica (D02) y Pagos Bancarios (D12)
-    tiene_memoria = bool(archivos_dict.get("memoria_economica"))
-    tiene_pagos = bool(archivos_dict.get("pagos_bancarios"))
+    # --- 6. Memoria Económica (D02 en PDF o Excel) y Pagos Bancarios (D12) ---
+    memoria_d02 = {}
+    for b, n in archivos_dict.get("memoria_economica", []):
+        memoria_d02.update(_parsear_memoria_economica_d02(b, n, trabajadores))
+
+    pagos_d12 = {}
+    for b, n in archivos_dict.get("pagos_bancarios", []):
+        pagos_d12.update(_parsear_pagos_bancarios_d12(b, n, trabajadores))
+
+    tiene_memoria = bool(archivos_dict.get("memoria_economica")) and bool(memoria_d02)
+    tiene_pagos = bool(archivos_dict.get("pagos_bancarios")) and bool(pagos_d12)
 
     # ==========================================================================
     # CÁLCULO DETERMINISTA P03: CUOTA EMPRESARIAL SS POR TRABAJADOR, AÑO Y MES
@@ -917,6 +1207,8 @@ def ejecutar_cdti_personal(archivos_dict, cliente="Cliente"):
     tot_p02_25 = 0.0
     for dni, w in sorted(trabajadores.items(), key=lambda kv: kv[1]["nombre"]):
         c25 = certs.get((dni, 2025))
+        d02_25 = memoria_d02.get((dni, 2025))
+        bruto_decl_25 = d02_25["bruto"] if (d02_25 and d02_25.get("bruto") is not None) else None
         if c25:
             tot_p02_25 = round(tot_p02_25 + c25["bruto_elegible"], 2)
             obs_extra = []
@@ -926,23 +1218,23 @@ def ejecutar_cdti_personal(archivos_dict, cliente="Cliente"):
                 obs_extra.append(f"Excluido IL/IT {_fmt_eur(c25['il_pago_delegado'])}")
             if c25["rentas_exentas"] > 0:
                 obs_extra.append(f"Revisar renta exenta {_fmt_eur(c25['rentas_exentas'])}")
-            est = "Recalculado | Pendiente Memoria D02" if not tiene_memoria else "Ejecutada"
+            est = "Conciliado" if bruto_decl_25 is not None else "Recalculado | Pendiente Memoria D02"
             ref = f"{c25['archivo']} p.{c25['pagina']}" + (f" ({'; '.join(obs_extra)})" if obs_extra else "")
             vals = [
-                dni, w["nombre"], 2025, "Pendiente D02",
+                dni, w["nombre"], 2025, bruto_decl_25 if bruto_decl_25 is not None else "Pendiente D02",
                 c25["dinerarias"], c25["especie"], c25["dietas_exceptuadas"], c25["il_pago_delegado"],
-                c25["rentas_exentas"], f"=E{r2}+F{r2}", "Pendiente D02", est, ref,
+                c25["rentas_exentas"], f"=E{r2}+F{r2}", f"=J{r2}-D{r2}" if bruto_decl_25 is not None else "Pendiente D02", est, ref,
             ]
         else:
             vals = [
-                dni, w["nombre"], 2025, "Pendiente D02",
+                dni, w["nombre"], 2025, bruto_decl_25 if bruto_decl_25 is not None else "Pendiente D02",
                 None, None, None, None, None, None, "Pendiente", "Sin Certificado 2025 (0h imputadas en 2025)", "No incluido en Certificados 2025",
             ]
         for ci, v in enumerate(vals, start=1):
             c = ws_p02.cell(row=r2, column=ci, value=v)
             c.border = borde
             c.font = f_norm
-            if ci in (5, 6, 7, 8, 9, 10) and v is not None:
+            if ci in (4, 5, 6, 7, 8, 9, 10, 11) and (isinstance(v, (int, float)) or str(v).startswith("=")):
                 c.number_format = fmt_eur
             if ci in (4, 11) and "Pendiente" in str(v):
                 c.font, c.fill = f_pend, fill_pend
@@ -952,7 +1244,10 @@ def ejecutar_cdti_personal(archivos_dict, cliente="Cliente"):
 
     # Total 2025
     ws_p02.cell(row=r2, column=1, value="▸ TOTAL 2025").font = f_bold
-    for ci, col_l in [(5, "E"), (6, "F"), (7, "G"), (8, "H"), (9, "I"), (10, "J")]:
+    cols_tot_25 = [(5, "E"), (6, "F"), (7, "G"), (8, "H"), (9, "I"), (10, "J")]
+    if tiene_memoria:
+        cols_tot_25 = [(4, "D")] + cols_tot_25 + [(11, "K")]
+    for ci, col_l in cols_tot_25:
         c = ws_p02.cell(row=r2, column=ci, value=f"=SUM({col_l}6:{col_l}{r2-1})")
         c.font, c.number_format = f_bold, fmt_eur
     for ci in range(1, 14):
@@ -993,26 +1288,34 @@ def ejecutar_cdti_personal(archivos_dict, cliente="Cliente"):
         if not noms_w and w["incidencias_idc"]:
             det_list.append(f"Sin nóminas 2026 ({w['incidencias_idc']})")
 
-        est = "Sin nóminas (baja IT)" if not noms_w else "Recalculado | Pendiente Memoria D02"
+        d02_26 = memoria_d02.get((dni, 2026))
+        bruto_decl_26 = d02_26["bruto"] if (d02_26 and d02_26.get("bruto") is not None) else None
+        est = "Sin nóminas (baja IT)" if not noms_w else ("Conciliado" if bruto_decl_26 is not None else "Recalculado | Pendiente Memoria D02")
+        # Fórmula visible para Bruto Elegible 2026 (= Total Devengado - Excluidos) y Diferencia si hay D02
         vals = [
-            dni, w["nombre"], 2026, len(noms_26_op), dev_26, excl_26, bon25_imp, eleg_26,
-            "Pendiente D02", "Pendiente D02", " | ".join(det_list) or "Sin exclusiones",
+            dni, w["nombre"], 2026, len(noms_26_op), dev_26, excl_26, bon25_imp, f"=E{r2b}-F{r2b}",
+            bruto_decl_26 if bruto_decl_26 is not None else "Pendiente D02",
+            f"=H{r2b}-I{r2b}" if bruto_decl_26 is not None else "Pendiente D02",
+            " | ".join(det_list) or "Sin exclusiones",
             est, f"NOMINAS 2026.pdf ({len(noms_w)} págs)" if noms_w else "-",
         ]
         for ci, v in enumerate(vals, start=1):
             c = ws_p02.cell(row=r2b, column=ci, value=v)
             c.border = borde
             c.font = f_norm
-            if ci in (5, 6, 7, 8):
+            if ci in (5, 6, 7, 8, 9, 10) and (isinstance(v, (int, float)) or str(v).startswith("=")):
                 c.number_format = fmt_eur
-            if ci in (9, 10):
+            if ci in (9, 10) and "Pendiente" in str(v):
                 c.font, c.fill = f_pend, fill_pend
             elif ci == 12:
-                c.font, c.fill = f_warn, fill_warn
+                c.font, c.fill = (f_ok, fill_ok) if est == "Conciliado" else (f_warn, fill_warn)
         r2b += 1
 
     ws_p02.cell(row=r2b, column=1, value="▸ TOTAL 2026").font = f_bold
-    for ci, col_l in [(4, "D"), (5, "E"), (6, "F"), (7, "G"), (8, "H")]:
+    cols_tot_26 = [(4, "D"), (5, "E"), (6, "F"), (7, "G"), (8, "H")]
+    if tiene_memoria:
+        cols_tot_26 += [(9, "I"), (10, "J")]
+    for ci, col_l in cols_tot_26:
         c = ws_p02.cell(row=r2b, column=ci, value=f"=SUM({col_l}{r2b_first}:{col_l}{r2b-1})")
         c.font = f_bold
         if ci >= 5:
@@ -1060,10 +1363,15 @@ def ejecutar_cdti_personal(archivos_dict, cliente="Cliente"):
                 al.append("Incluye L03 atrasos/bonus")
             if agg["comp_it"] > 0:
                 al.append(f"Compensación IT: {_fmt_eur(agg['comp_it'])}")
+            d02_ss = memoria_d02.get((dni, anio_loop))
+            ss_decl = d02_ss["ss"] if (d02_ss and d02_ss.get("ss") is not None) else None
             vals = [
                 dni, w["nombre"], anio_loop, agg["meses"], w["at_ep"] / 100.0,
-                agg["base_cc"], agg["base_at"], agg["cuota_emp"], "Pendiente D02", "Pendiente D02",
-                agg["comp_it"], " | ".join(al) or "-", "Recalculado | Pendiente Memoria D02",
+                agg["base_cc"], agg["base_at"], agg["cuota_emp"],
+                ss_decl if ss_decl is not None else "Pendiente D02",
+                f"=H{r3}-I{r3}" if ss_decl is not None else "Pendiente D02",
+                agg["comp_it"], " | ".join(al) or "-",
+                "Conciliado" if ss_decl is not None else "Recalculado | Pendiente Memoria D02",
             ]
             for ci, v in enumerate(vals, start=1):
                 c = ws_p03.cell(row=r3, column=ci, value=v)
@@ -1071,13 +1379,26 @@ def ejecutar_cdti_personal(archivos_dict, cliente="Cliente"):
                 c.font = f_norm
                 if ci == 5:
                     c.number_format = fmt_pct
-                elif ci in (6, 7, 8, 11):
+                elif ci in (6, 7, 8, 9, 10, 11) and (isinstance(v, (int, float)) or str(v).startswith("=")):
                     c.number_format = fmt_eur
-                elif ci in (9, 10):
+                elif ci in (9, 10) and "Pendiente" in str(v):
                     c.font, c.fill = f_pend, fill_pend
                 elif ci == 13:
-                    c.font, c.fill = f_warn, fill_warn
+                    c.font, c.fill = (f_ok, fill_ok) if ss_decl is not None else (f_warn, fill_warn)
             r3 += 1
+
+    # Fila total Tabla 1 P03 con fórmulas visibles
+    ws_p03.cell(row=r3, column=1, value="▸ TOTAL SS EMPRESA").font = f_bold
+    cols_tot_p03 = [(6, "F"), (7, "G"), (8, "H"), (11, "K")]
+    if tiene_memoria:
+        cols_tot_p03 += [(9, "I"), (10, "J")]
+    for ci, col_l in cols_tot_p03:
+        c = ws_p03.cell(row=r3, column=ci, value=f"=SUM({col_l}6:{col_l}{r3-1})")
+        c.font, c.number_format = f_bold, fmt_eur
+    for ci in range(1, 14):
+        ws_p03.cell(row=r3, column=ci).border = borde_tot
+        ws_p03.cell(row=r3, column=ci).fill = fill_gris
+    r3 += 1
 
     # Tabla 3B: Detalle mensual RNT
     r3m_hdr = r3 + 2
@@ -1123,7 +1444,7 @@ def ejecutar_cdti_personal(archivos_dict, cliente="Cliente"):
     _hdr(ws_p05, 4, [
         "NIF/DNI", "Trabajador", "Proyecto", "Año",
         "Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic",
-        "Total Horas Partes", "Horas Memoria (D02)", "Control Firma / Archivo",
+        "Total Horas Partes", "Horas Memoria (D02)", "Dif. Horas", "Control Firma / Archivo",
     ])
     r5 = 5
     tot_h_25 = 0.0
@@ -1140,35 +1461,44 @@ def ejecutar_cdti_personal(archivos_dict, cliente="Cliente"):
         ctrl = f"{'Sin fecha firma (Excel borrador)' if not p['fecha_firma'] else 'Firma: ' + p['fecha_firma']} | {p['archivo']}"
         if len(lst) > 1:
             ctrl = f"ALERTA DUPLICADO ({len(lst)}x) | " + ctrl
+        d02_h = memoria_d02.get((dni, anio))
+        h_decl = d02_h["horas"] if (d02_h and d02_h.get("horas") is not None) else None
         vals = [
             dni, p["trabajador"], p["proyecto"], anio,
             *[p["meses"][m] for m in range(1, 13)],
-            f"=SUM(E{r5}:P{r5})", "Pendiente D02", ctrl,
+            f"=SUM(E{r5}:P{r5})",
+            h_decl if h_decl is not None else "Pendiente D02",
+            f"=Q{r5}-R{r5}" if h_decl is not None else "Pendiente D02",
+            ctrl,
         ]
         for ci, v in enumerate(vals, start=1):
             c = ws_p05.cell(row=r5, column=ci, value=v)
             c.border = borde
             c.font = f_norm
-            if 5 <= ci <= 17:
+            if 5 <= ci <= 19 and (isinstance(v, (int, float)) or str(v).startswith("=")):
                 c.number_format = fmt_num
-            if ci == 18:
+            if ci in (18, 19) and "Pendiente" in str(v):
                 c.font, c.fill = f_pend, fill_pend
-            elif ci == 19 and "Sin fecha firma" in ctrl:
+            elif ci == 20 and "Sin fecha firma" in ctrl:
                 c.font, c.fill = f_warn, fill_warn
         r5 += 1
 
     ws_p05.cell(row=r5, column=1, value="▸ TOTAL HORAS PARTES").font = f_bold
     c_tot_h = ws_p05.cell(row=r5, column=17, value=f"=SUM(Q5:Q{r5-1})")
     c_tot_h.font, c_tot_h.number_format = f_bold, fmt_num
-    ws_p05.cell(row=r5, column=19, value=f"2025: {tot_h_25:.0f} h | 2026: {tot_h_26:.0f} h | Total: {tot_h_25 + tot_h_26:.0f} h").font = f_bold
-    for ci in range(1, 20):
+    if tiene_memoria:
+        for ci, col_l in [(18, "R"), (19, "S")]:
+            ct = ws_p05.cell(row=r5, column=ci, value=f"=SUM({col_l}5:{col_l}{r5-1})")
+            ct.font, ct.number_format = f_bold, fmt_num
+    ws_p05.cell(row=r5, column=20, value=f"2025: {tot_h_25:.0f} h | 2026: {tot_h_26:.0f} h | Total: {tot_h_25 + tot_h_26:.0f} h").font = f_bold
+    for ci in range(1, 21):
         ws_p05.cell(row=r5, column=ci).border = borde_tot
         ws_p05.cell(row=r5, column=ci).fill = fill_gris
 
     _anchos(ws_p05, {
         "A": 13, "B": 28, "C": 14, "D": 7,
         **{get_column_letter(c): 7.5 for c in range(5, 17)},
-        "Q": 17, "R": 16, "S": 46,
+        "Q": 17, "R": 16, "S": 13, "T": 46,
     })
 
     # ==========================================================================
@@ -1189,25 +1519,36 @@ def ejecutar_cdti_personal(archivos_dict, cliente="Cliente"):
     tot_liq_26 = 0.0
     for nm in sorted(nominas, key=lambda x: (x["nombre"], x["anio_pago"], x["mes_pago"], x["pagina"])):
         tot_liq_26 = round(tot_liq_26 + nm["liquido"], 2)
-        vals = [
-            nm["dni"], nm["nombre"], nm["periodo_txt"], nm["anio_pago"],
-            MESES_NOMBRE.get(nm["mes_pago"], str(nm["mes_pago"])),
-            nm["liquido"], "Pendiente D12", "Pendiente D12", "Pendiente D12",
-            f"Pendiente remesa/cert. bancario | {nm['archivo']} p.{nm['pagina']}",
-        ]
+        pg_d12 = pagos_d12.get((nm["dni"], nm["anio_pago"], nm["mes_pago"]))
+        if pg_d12:
+            vals = [
+                nm["dni"], nm["nombre"], nm["periodo_txt"], nm["anio_pago"],
+                MESES_NOMBRE.get(nm["mes_pago"], str(nm["mes_pago"])),
+                nm["liquido"], pg_d12["importe"], pg_d12["fecha"], f"=G{r9}-F{r9}",
+                f"Acreditado ({pg_d12['ref']}) | {nm['archivo']} p.{nm['pagina']}",
+            ]
+        else:
+            vals = [
+                nm["dni"], nm["nombre"], nm["periodo_txt"], nm["anio_pago"],
+                MESES_NOMBRE.get(nm["mes_pago"], str(nm["mes_pago"])),
+                nm["liquido"], "Pendiente D12", "Pendiente D12", "Pendiente D12",
+                f"Pendiente remesa/cert. bancario | {nm['archivo']} p.{nm['pagina']}",
+            ]
         for ci, v in enumerate(vals, start=1):
             c = ws_p09.cell(row=r9, column=ci, value=v)
             c.border = borde
             c.font = f_norm
-            if ci == 6:
+            if ci in (6, 7, 9) and (isinstance(v, (int, float)) or str(v).startswith("=")):
                 c.number_format = fmt_eur
-            elif ci in (7, 8, 9):
+            elif ci in (7, 8, 9) and "Pendiente" in str(v):
                 c.font, c.fill = f_pend, fill_pend
         r9 += 1
 
     ws_p09.cell(row=r9, column=1, value="▸ TOTAL LÍQUIDOS NÓMINAS").font = f_bold
-    c_tl = ws_p09.cell(row=r9, column=6, value=f"=SUM(F5:F{r9-1})")
-    c_tl.font, c_tl.number_format = f_bold, fmt_eur
+    cols_tot_p09 = [(6, "F")] + ([(7, "G"), (9, "I")] if tiene_pagos else [])
+    for ci, col_l in cols_tot_p09:
+        c_tl = ws_p09.cell(row=r9, column=ci, value=f"=SUM({col_l}5:{col_l}{r9-1})")
+        c_tl.font, c_tl.number_format = f_bold, fmt_eur
     for ci in range(1, 11):
         ws_p09.cell(row=r9, column=ci).border = borde_tot
         ws_p09.cell(row=r9, column=ci).fill = fill_gris
@@ -1296,34 +1637,66 @@ def ejecutar_cdti_personal(archivos_dict, cliente="Cliente"):
     return excel_bytes, resumen
 
 
-def ejecutar_cdti_desde_carpeta(ruta_carpeta, cliente="Cliente"):
-    """Escanea una carpeta local de expediente CDTI y ejecuta P02, P03, P05 y P09."""
+def _es_archivo_resultado_previo_cdti(nombre):
+    nl = nombre.lower()
+    return nl.startswith(("~$", "cdti_personal_", "resultado_cdti_"))
+
+
+def ejecutar_cdti_desde_archivos(lista_archivos, cliente="Cliente"):
+    """
+    Clasifica una lista en memoria [(bytes, nombre, subcarpeta_opcional), ...]
+    procedente de SharePoint/n8n (incluso en modo plano sin subcarpeta) y ejecuta
+    las 4 pruebas acotadas CDTI (P02, P03, P05, P09).
+    """
     archivos_dict = {
         "idcs": [], "certificados": [], "nominas": [], "rnts": [],
         "partes_horarios": [], "memoria_economica": [], "pagos_bancarios": [],
     }
+    for item in lista_archivos:
+        if len(item) == 3:
+            data, fn, rel = item
+        else:
+            data, fn = item
+            rel = ""
+        if not fn or _es_archivo_resultado_previo_cdti(fn):
+            continue
+        fl = fn.lower()
+        dl = str(rel or "").lower()
+
+        if "convenio" in fl:
+            continue
+        elif "idc" in fl and fl.endswith(".pdf"):
+            archivos_dict["idcs"].append((data, fn))
+        elif ("certificado" in fl or "retencion" in fl or "190" in fl or "10t" in fl) and fl.endswith(".pdf") and "banc" not in fl:
+            archivos_dict["certificados"].append((data, fn))
+        elif "rnt" in fl and fl.endswith(".pdf"):
+            archivos_dict["rnts"].append((data, fn))
+        elif ("memoria" in fl or "justific" in fl) and fl.endswith((".pdf", ".xlsx", ".xls")):
+            archivos_dict["memoria_economica"].append((data, fn))
+        elif any(k in fl for k in ("remesa", "pago", "banco", "bancari", "transfer", "extracto")) and fl.endswith((".pdf", ".xlsx", ".xls")):
+            archivos_dict["pagos_bancarios"].append((data, fn))
+        elif ("nomina" in fl or "nómina" in fl) and fl.endswith(".pdf"):
+            archivos_dict["nominas"].append((data, fn))
+        elif (fl.startswith("ph_") or "parte" in fl or "parte" in dl or "horario" in fl) and fl.endswith((".xlsx", ".xls")):
+            archivos_dict["partes_horarios"].append((data, fn))
+
+    if not any(archivos_dict.values()):
+        raise ValueError(
+            "No se encontraron documentos válidos de Subvenciones CDTI (IDC, RNT, Certificados 190, "
+            "Nóminas PDF, Partes horarios Excel, Memoria económica PDF o Pagos bancarios) en la carpeta seleccionada."
+        )
+    return ejecutar_cdti_personal(archivos_dict, cliente=cliente)
+
+
+def ejecutar_cdti_desde_carpeta(ruta_carpeta, cliente="Cliente"):
+    """Escanea una carpeta local de expediente CDTI y delega en ejecutar_cdti_desde_archivos."""
+    lista = []
     for root, _, files in os.walk(ruta_carpeta):
         for fn in sorted(files):
-            if fn.startswith("~$"):
+            if _es_archivo_resultado_previo_cdti(fn):
                 continue
             full = os.path.join(root, fn)
-            fl = fn.lower()
-            rel = os.path.relpath(root, ruta_carpeta).lower()
+            rel = os.path.relpath(root, ruta_carpeta)
             with open(full, "rb") as f:
-                data = f.read()
-            if "idc" in fl and fl.endswith(".pdf"):
-                archivos_dict["idcs"].append((data, fn))
-            elif ("certificado" in fl or "retencion" in fl or "190" in fl) and fl.endswith(".pdf"):
-                archivos_dict["certificados"].append((data, fn))
-            elif "nomina" in fl and fl.endswith(".pdf"):
-                archivos_dict["nominas"].append((data, fn))
-            elif "rnt" in fl and fl.endswith(".pdf"):
-                archivos_dict["rnts"].append((data, fn))
-            elif (fl.startswith("ph_") or "parte" in fl or "parte" in rel) and fl.endswith(".xlsx"):
-                archivos_dict["partes_horarios"].append((data, fn))
-            elif "memoria" in fl and fl.endswith((".xlsx", ".xls")):
-                archivos_dict["memoria_economica"].append((data, fn))
-            elif any(k in fl for k in ("remesa", "pago", "banco", "transfer", "certificado_banc")) and fl.endswith((".pdf", ".xlsx", ".xls")):
-                archivos_dict["pagos_bancarios"].append((data, fn))
-
-    return ejecutar_cdti_personal(archivos_dict, cliente=cliente)
+                lista.append((f.read(), fn, rel))
+    return ejecutar_cdti_desde_archivos(lista, cliente=cliente)

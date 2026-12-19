@@ -573,9 +573,27 @@
               Lectura automática de <strong>carpeta y subcarpetas</strong> (Libro Diario, CIRBE, cartas bancarias digitales o manuscritas y cuadros de amortización). Concilia al céntimo, separa garantías/avales y genera las 7 pestañas oficiales.
             </p>
           </div>
+          <div class="task-card" id="card-ccaa" onclick="seleccionarTarea('revision_ccaa')">
+            <h3>Revisión CCAA · Omisiones en Memoria</h3>
+            <p>
+              Lectura automática de <strong>carpeta</strong> (Memoria/CCAA en <code>.docx/.pdf</code>, Balance S2A, PyG S2A y cuestionario opcional). Identifica únicamente posibles omisiones aplicables e inconsistencias formales, con cuadre y fórmulas Excel.
+            </p>
+          </div>
+          <div class="task-card" id="card-cdti" onclick="seleccionarTarea('cdti_personal')">
+            <h3>Subvenciones CDTI · Personal (P02, P03, P05, P09)</h3>
+            <p>
+              Lectura automática de <strong>carpeta y subcarpetas</strong> (IDC, RNT, Certificados 190, Nóminas PDF, Partes horarios Excel, Memoria económica PDF y Pagos bancarios). Ejecución incremental sin bloquear si falta algún soporte.
+            </p>
+          </div>
+          <div class="task-card" id="card-cp01" onclick="seleccionarTarea('circularizacion_cp01')">
+            <h3>Circularización · Clientes y Proveedores (CP01)</h3>
+            <p>
+              Lectura automática de <strong>carpeta</strong> (Libro Diario N, respuestas de circularización PDF/Word/escaneadas, extractos de terceros y Diario posterior opcional). Concilia saldos 400–438 y recalcula residual con fórmulas <code>SUMIFS</code>.
+            </p>
+          </div>
         </div>
 
-        <!-- PANEL ESPECÍFICO DE CARPETAS PARA PRUEBAS MULTIDOCUMENTO (PERSONAL / DEUDA FINANCIERA) -->
+        <!-- PANEL ESPECÍFICO DE CARPETAS PARA PRUEBAS MULTIDOCUMENTO (PERSONAL / DEUDA FINANCIERA / REVISIÓN CCAA) -->
         <div id="personal-folders-box" class="hidden" style="background-color: var(--marfil); border: 1px solid var(--borde); border-radius: 10px; padding: 16px; margin-bottom: 18px;">
           <div id="folders-box-title" style="font-size: 13px; font-weight: 700; color: var(--negro); margin-bottom: 10px;">
             📂 Carpetas de documentación (escaneo automático de subcarpetas)
@@ -586,7 +604,7 @@
               <select id="personal-src-select"></select>
             </div>
             <div>
-              <label for="personal-diarios-select">Carpeta adicional de Diarios (si están aparte):</label>
+              <label id="folders-extra-label" for="personal-diarios-select">Carpeta adicional de Diarios (si están aparte):</label>
               <select id="personal-diarios-select"></select>
             </div>
           </div>
@@ -763,7 +781,7 @@
         const archivosExcel = archivosTodos.filter(a => a.name.toLowerCase().endsWith('.xlsx'));
         const archivosPersonal = archivosTodos.filter(a => {
           const nl = a.name.toLowerCase();
-          return nl.endsWith('.xlsx') || nl.endsWith('.xls') || nl.endsWith('.pdf');
+          return nl.endsWith('.xlsx') || nl.endsWith('.xls') || nl.endsWith('.xlt') || nl.endsWith('.pdf') || nl.endsWith('.docx');
         });
 
         const actual = RUTA_NAVEGACION[RUTA_NAVEGACION.length - 1];
@@ -772,7 +790,7 @@
           actual.name.toLowerCase().includes('audit') ||
           carpetas.some(c => {
             const nl = c.name.toLowerCase();
-            return nl.includes('revisi') || nl.includes('diario') || nl.includes('personal') || nl.includes('deuda') || nl.includes('financ') || nl.includes('banc');
+            return nl.includes('revisi') || nl.includes('diario') || nl.includes('personal') || nl.includes('deuda') || nl.includes('financ') || nl.includes('banc') || nl.includes('ccaa') || nl.includes('cuentas') || nl.includes('cdti') || nl.includes('subvenc') || nl.includes('circular') || nl.includes('client') || nl.includes('proveed');
           })
         ) {
           CARPETAS_NIVEL_AREA = [
@@ -793,7 +811,7 @@
         } else {
           grid.innerHTML = carpetas.map(c => {
             const nl = c.name.toLowerCase();
-            const esDestacada = nl.includes('diario') || nl.includes('audit') || nl.includes('personal') || nl.includes('deuda') || nl.includes('financ') || nl.includes('banc');
+            const esDestacada = nl.includes('diario') || nl.includes('audit') || nl.includes('personal') || nl.includes('deuda') || nl.includes('financ') || nl.includes('banc') || nl.includes('ccaa') || nl.includes('cuentas') || nl.includes('cdti') || nl.includes('subvenc') || nl.includes('circular');
             return `
               <div class="folder-chip ${esDestacada ? 'highlight' : ''}" onclick="entrarSubcarpeta('${c.id}', '${c.name.replace(/'/g, "\\'")}')">
                 <span>📁</span>
@@ -814,12 +832,12 @@
           `).join('');
           const otrosDocs = archivosPersonal.length - archivosExcel.length;
           if (otrosDocs > 0) {
-            fileList.innerHTML += `<div class="alert-box alert-info" style="margin-top:8px;">📄 Además se detectaron <strong>${otrosDocs} archivo(s) adicionales (.pdf / .xls)</strong> en esta carpeta (listos para Área de Personal o Deuda Financiera).</div>`;
+            fileList.innerHTML += `<div class="alert-box alert-info" style="margin-top:8px;">📄 Además se detectaron <strong>${otrosDocs} archivo(s) adicionales (.pdf / .xls / .xlt / .docx)</strong> en esta carpeta (listos para Área de Personal, Deuda Financiera o Revisión CCAA).</div>`;
           }
         } else if (archivosPersonal.length > 0) {
-          fileList.innerHTML = `<div class="alert-box alert-info" style="margin-top:0;">📄 Se detectaron <strong>${archivosPersonal.length} archivo(s) (.pdf / .xls)</strong> en esta carpeta. Si vas a ejecutar <strong>Área de Personal</strong> o <strong>Deuda Financiera</strong>, puedes seleccionarla directamente en el Paso 3.</div>`;
+          fileList.innerHTML = `<div class="alert-box alert-info" style="margin-top:0;">📄 Se detectaron <strong>${archivosPersonal.length} archivo(s) (.pdf / .xls / .xlt / .docx)</strong> en esta carpeta. Si vas a ejecutar <strong>Área de Personal</strong>, <strong>Deuda Financiera</strong> o <strong>Revisión CCAA</strong>, puedes seleccionarla directamente en el Paso 3.</div>`;
         } else {
-          fileList.innerHTML = '<div class="alert-box alert-info" style="margin-top:0;">No hay archivos <code>.xlsx</code> en esta carpeta. Haz clic en <strong>Diarios</strong>, <strong>Personal</strong>, <strong>Deuda Financiera</strong> o <strong>Audit 2026</strong> para seleccionarlos.</div>';
+          fileList.innerHTML = '<div class="alert-box alert-info" style="margin-top:0;">No hay archivos <code>.xlsx</code> en esta carpeta. Haz clic en <strong>Diarios</strong>, <strong>Personal</strong>, <strong>Deuda Financiera</strong>, <strong>CCAA</strong> o <strong>Audit 2026</strong> para seleccionarlos.</div>';
         }
       } catch (err) {
         grid.innerHTML = `<div class="alert-box alert-error">${err.message}</div>`;
@@ -850,18 +868,38 @@
       document.getElementById('card-inm').classList.toggle('active', tarea === 'movimiento_inmovilizado');
       document.getElementById('card-per').classList.toggle('active', tarea === 'area_personal');
       document.getElementById('card-df').classList.toggle('active', tarea === 'deuda_financiera');
+      document.getElementById('card-ccaa').classList.toggle('active', tarea === 'revision_ccaa');
+      document.getElementById('card-cdti').classList.toggle('active', tarea === 'cdti_personal');
+      document.getElementById('card-cp01').classList.toggle('active', tarea === 'circularizacion_cp01');
 
-      const esPorCarpetas = (tarea === 'area_personal' || tarea === 'deuda_financiera');
+      const esPorCarpetas = ['area_personal', 'deuda_financiera', 'revision_ccaa', 'cdti_personal', 'circularizacion_cp01'].includes(tarea);
       document.getElementById('personal-folders-box').classList.toggle('hidden', !esPorCarpetas);
 
       if (tarea === 'area_personal') {
         document.getElementById('folders-box-title').textContent = '📂 Carpetas de documentación para Área de Personal (escaneo automático de subcarpetas)';
         document.getElementById('folders-src-label').textContent = 'Carpeta con documentación de Personal:';
-        document.getElementById('folders-box-help').innerHTML = 'No hace falta marcar los archivos uno a uno: el motor leerá automáticamente todos los <code>.xls</code>, <code>.xlsx</code> y <code>.pdf</code> dentro de las carpetas indicadas y sus subcarpetas (<code>MOD_111</code>, <code>Nominas_Mensual</code>, <code>RLC</code>, etc.).';
+        document.getElementById('folders-extra-label').textContent = 'Carpeta adicional de Diarios (si están aparte):';
+        document.getElementById('folders-box-help').innerHTML = 'No hace falta marcar los archivos uno a uno: el motor leerá automáticamente todos los <code>.xls</code>, <code>.xlsx</code>, <code>.xlt</code> y <code>.pdf</code> dentro de las carpetas indicadas y sus subcarpetas (<code>MOD_111</code>, <code>Nominas_Mensual</code>, <code>RLC</code>, etc.).';
       } else if (tarea === 'deuda_financiera') {
         document.getElementById('folders-box-title').textContent = '📂 Carpetas de documentación para Deuda Financiera DF01 (escaneo automático de subcarpetas)';
         document.getElementById('folders-src-label').textContent = 'Carpeta con documentación de Deuda Financiera:';
+        document.getElementById('folders-extra-label').textContent = 'Carpeta adicional de Diarios (si están aparte):';
         document.getElementById('folders-box-help').innerHTML = 'El motor leerá automáticamente el Libro Diario, el PDF de <code>CIRBE</code> y todas las subcarpetas (<code>Cartas circularización</code> digitales o manuscritas y <code>Cuadros amortización</code> escaneados).';
+      } else if (tarea === 'revision_ccaa') {
+        document.getElementById('folders-box-title').textContent = '📂 Carpetas de documentación para Revisión de Cuentas Anuales (Omisiones en Memoria)';
+        document.getElementById('folders-src-label').textContent = 'Carpeta con CCAA / Memoria, Balance y PyG:';
+        document.getElementById('folders-extra-label').textContent = 'Carpeta adicional opcional (si Balance/PyG o cuestionario están aparte):';
+        document.getElementById('folders-box-help').innerHTML = 'El motor leerá la Memoria/CCAA (<code>.docx</code> o <code>.pdf</code>), Balance y PyG S2A y el cuestionario oficial (si no está en la carpeta, aplica el catálogo REA 10ª ed. 2026), devolviendo únicamente las posibles omisiones aplicables.';
+      } else if (tarea === 'cdti_personal') {
+        document.getElementById('folders-box-title').textContent = '📂 Carpetas de documentación para Subvenciones CDTI (P02, P03, P05 y P09)';
+        document.getElementById('folders-src-label').textContent = 'Carpeta del expediente CDTI (IDC, RNT, Nóminas, Partes...):';
+        document.getElementById('folders-extra-label').textContent = 'Carpeta adicional opcional (ej. Memoria Económica o Pagos aparte):';
+        document.getElementById('folders-box-help').innerHTML = 'Escanea automáticamente <code>IDC</code>, <code>RNT</code>, Certificados 190, Nóminas PDF, Partes horarios Excel, Memoria Económica PDF (<code>D02</code>) y Remesas/Pagos bancarios (<code>D12</code>). Nunca bloquea si falta algún soporte.';
+      } else if (tarea === 'circularizacion_cp01') {
+        document.getElementById('folders-box-title').textContent = '📂 Carpetas de documentación para Circularización Clientes/Proveedores (CP01)';
+        document.getElementById('folders-src-label').textContent = 'Carpeta con respuestas de circularización y extractos:';
+        document.getElementById('folders-extra-label').textContent = 'Carpeta adicional de Diarios (Libro Diario N / posterior):';
+        document.getElementById('folders-box-help').innerHTML = 'Concilia los saldos contables <code>400–438</code> del Diario contra las respuestas recibidas (<code>.pdf</code>, <code>.docx</code> o escaneadas) y genera las pestañas <code>Resultados acumulados</code> y <code>Detalle partidas</code> con fórmulas <code>SUMIFS</code>.';
       }
       actualizarSelectorDestino();
     }
@@ -877,33 +915,51 @@
       selPer.innerHTML = opcionesHtml;
       const etiquetaDia = TAREA_ACTUAL === 'deuda_financiera'
         ? '(Ninguna — el Libro Diario ya está dentro de la carpeta de Deuda Financiera)'
-        : '(Ninguna — los diarios ya están dentro de la carpeta de Personal)';
+        : (TAREA_ACTUAL === 'revision_ccaa'
+            ? '(Ninguna — todos los documentos de CCAA están en la misma carpeta)'
+            : (TAREA_ACTUAL === 'cdti_personal'
+                ? '(Ninguna — toda la documentación CDTI está en la misma carpeta)'
+                : (TAREA_ACTUAL === 'circularizacion_cp01'
+                    ? '(Ninguna — el Libro Diario ya está dentro de la carpeta de Circularización)'
+                    : '(Ninguna — los diarios ya están dentro de la carpeta de Personal)')));
       selDia.innerHTML = `<option value="">${etiquetaDia}</option>` + opcionesHtml;
 
-      const claveDest = TAREA_ACTUAL === 'revision_analitica'
-        ? 'anal'
-        : (TAREA_ACTUAL === 'movimiento_inmovilizado'
-            ? 'inmovil'
-            : (TAREA_ACTUAL === 'deuda_financiera' ? 'deuda' : 'personal'));
+      const mapaDest = {
+        revision_analitica: 'anal',
+        movimiento_inmovilizado: 'inmovil',
+        deuda_financiera: 'deuda',
+        revision_ccaa: 'ccaa',
+        cdti_personal: 'cdti',
+        circularizacion_cp01: 'circular',
+        area_personal: 'personal',
+      };
+      const claveDest = mapaDest[TAREA_ACTUAL] || 'personal';
       const encontradaDest = CARPETAS_NIVEL_AREA.find(c => c.name.toLowerCase().includes(claveDest));
       if (encontradaDest) selDest.value = encontradaDest.id;
 
       if (TAREA_ACTUAL === 'deuda_financiera') {
-        const carpDf = CARPETAS_NIVEL_AREA.find(c => {
-          const nl = c.name.toLowerCase();
-          return nl.includes('deuda') || nl.includes('financ') || nl.includes('banc') || nl.includes('circular');
-        });
+        const carpDf = CARPETAS_NIVEL_AREA.find(c => /deuda|financ|banc/.test(c.name.toLowerCase()));
         if (carpDf) selPer.value = carpDf.id;
+      } else if (TAREA_ACTUAL === 'revision_ccaa') {
+        const carpCcaa = CARPETAS_NIVEL_AREA.find(c => /ccaa|cuentas|memoria/.test(c.name.toLowerCase()));
+        if (carpCcaa) selPer.value = carpCcaa.id;
+      } else if (TAREA_ACTUAL === 'cdti_personal') {
+        const carpCdti = CARPETAS_NIVEL_AREA.find(c => /cdti|subvenc|hito/.test(c.name.toLowerCase()));
+        if (carpCdti) selPer.value = carpCdti.id;
+      } else if (TAREA_ACTUAL === 'circularizacion_cp01') {
+        const carpCp = CARPETAS_NIVEL_AREA.find(c => /circular|client|proveed|cp01/.test(c.name.toLowerCase()));
+        if (carpCp) selPer.value = carpCp.id;
       } else {
-        const carpPer = CARPETAS_NIVEL_AREA.find(c => {
-          const nl = c.name.toLowerCase();
-          return nl.includes('personal') || nl.includes('nomin') || nl.includes('laboral');
-        });
+        const carpPer = CARPETAS_NIVEL_AREA.find(c => /personal|nomin|laboral/.test(c.name.toLowerCase()));
         if (carpPer) selPer.value = carpPer.id;
       }
 
-      const carpDia = CARPETAS_NIVEL_AREA.find(c => c.name.toLowerCase().includes('diario'));
-      if (carpDia) selDia.value = carpDia.id;
+      if (['area_personal', 'deuda_financiera', 'circularizacion_cp01'].includes(TAREA_ACTUAL)) {
+        const carpDia = CARPETAS_NIVEL_AREA.find(c => c.name.toLowerCase().includes('diario'));
+        if (carpDia) selDia.value = carpDia.id;
+      } else {
+        selDia.value = '';
+      }
     }
 
     function limpiarMensajesEjecucion() {
@@ -936,7 +992,7 @@
       const emailAviso = document.getElementById('auditor-email').value.trim();
 
       let payload;
-      if (TAREA_ACTUAL === 'area_personal' || TAREA_ACTUAL === 'deuda_financiera') {
+      if (['area_personal', 'deuda_financiera', 'revision_ccaa', 'cdti_personal', 'circularizacion_cp01'].includes(TAREA_ACTUAL)) {
         const carpSrcId = document.getElementById('personal-src-select').value;
         const carpDiaId = document.getElementById('personal-diarios-select').value;
         const carpetasOrigen = [carpSrcId, carpDiaId].filter(Boolean);
@@ -972,6 +1028,12 @@
         statusEl.innerHTML = '⏳ <strong>Proceso en curso (Área de Personal P01–P05):</strong> escaneando subcarpetas en SharePoint, extrayendo nóminas, Modelo 190, Modelos 111, RLC, plantilla media y convenio, y conciliando contra el Libro Diario. Esto suele tardar entre 25 y 60 segundos...';
       } else if (TAREA_ACTUAL === 'deuda_financiera') {
         statusEl.innerHTML = '⏳ <strong>Proceso en curso (Deuda Financiera DF01):</strong> leyendo Libro Diario, CIRBE, cartas bancarias (digitales y manuscritas con IA Vision) y cuadros de amortización, conciliando posiciones y clasificando corto/largo plazo. Esto suele tardar entre 40 y 120 segundos...';
+      } else if (TAREA_ACTUAL === 'revision_ccaa') {
+        statusEl.innerHTML = '⏳ <strong>Proceso en curso (Revisión CCAA — Omisiones en Memoria):</strong> leyendo la Memoria, Balance S2A, PyG S2A y el cuestionario oficial REA, determinando bloques aplicables, verificando el cuadre numérico y detectando posibles omisiones. Esto suele tardar entre 30 y 90 segundos...';
+      } else if (TAREA_ACTUAL === 'cdti_personal') {
+        statusEl.innerHTML = '⏳ <strong>Proceso en curso (Subvenciones CDTI — P02, P03, P05 y P09):</strong> procesando IDCs, RNTs (L00+L03), Certificados 190, Nóminas PDF, Partes horarios Excel, Memoria Económica PDF y Pagos bancarios. Esto suele tardar entre 30 y 90 segundos...';
+      } else if (TAREA_ACTUAL === 'circularizacion_cp01') {
+        statusEl.innerHTML = '⏳ <strong>Proceso en curso (Circularización CP01 — Clientes y Proveedores):</strong> calculando saldos 400–438 del Diario, extrayendo respuestas de circularización y conciliando diferencias y partidas pendientes. Esto suele tardar entre 30 y 90 segundos...';
       } else {
         statusEl.innerHTML = '⏳ <strong>Proceso en curso:</strong> descargando diarios desde SharePoint, ejecutando los cálculos deterministas, redactando conclusiones razonadas y guardando el papel de trabajo en vuestra carpeta. Esto suele tardar entre 30 y 90 segundos...';
       }

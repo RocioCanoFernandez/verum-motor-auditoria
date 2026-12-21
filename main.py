@@ -61,7 +61,7 @@ _registro_accesos: deque = deque(maxlen=500)
 
 app = FastAPI(
     title="SeviAI - Motor de Auditoría Verum Auditores",
-    version="2.5.0",
+    version="2.5.1",
     description="Motor determinista + IA para automatización de pruebas de auditoría conectado a SharePoint vía n8n.",
 )
 
@@ -319,7 +319,14 @@ async def lanzar_prueba_via_n8n(request: Request, x_lanzador_pin: str | None = H
 
             resp = await client.post(url, json=payload)
             if resp.status_code >= 400:
-                raise HTTPException(status_code=502, detail=f"n8n devolvió error {resp.status_code}: {resp.text[:300]}")
+                txt_err = resp.text[:400]
+                if "resourceLocked" in txt_err or "locked" in txt_err.lower():
+                    raise HTTPException(
+                        status_code=409,
+                        detail="El archivo Excel de salida ya existe y está abierto en SharePoint/Excel. Ciérralo antes de volver a lanzar la prueba.",
+                    )
+                # Devolvemos 422 (en lugar de 502) para que el proxy inverso no tape el mensaje real con una página HTML genérica
+                raise HTTPException(status_code=422, detail=f"Error en el flujo de procesamiento (n8n HTTP {resp.status_code}): {txt_err}")
             return resp.json()
     except HTTPException:
         raise

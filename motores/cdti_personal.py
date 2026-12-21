@@ -103,6 +103,11 @@ def _norm_texto(s):
     return " ".join(s.split())
 
 
+def _norm_txt(s):
+    """Versión en minúsculas de _norm_texto para comparación de cabeceras y archivos."""
+    return _norm_texto(s).lower()
+
+
 def _norm_dni(s):
     """Normaliza NIF/DNI/NIE eliminando ceros a la izquierda (el IDC añade un '0' delante)."""
     s = re.sub(r"[^A-Za-z0-9]", "", str(s or "")).upper()
@@ -625,6 +630,56 @@ def _parsear_parte_horario_excel(contenido_bytes, nombre_archivo):
     return partes
 
 
+def _parsear_parte_horario_pdf(contenido_bytes, nombre_archivo):
+    """
+    Extrae horas mensuales/anuales, trabajador, proyecto y fecha de firma de un
+    Parte Horario en PDF (Anexo 4 CDTI firmado, ej. '1. Parte_horario_Berrocal_2026.pdf').
+    """
+    doc = pymupdf.open(stream=contenido_bytes, filetype="pdf")
+    full_txt = "\n".join(pg.get_text("text") for pg in doc)
+    doc.close()
+
+    m_an = re.search(r"\b(202[3-9])\b", full_txt[:1500] + " " + nombre_archivo)
+    anio = int(m_an.group(1)) if m_an else 2026
+    m_trab = re.search(r"(?:trabajador|nombre|empleado|personal)\s*[:\-]\s*([^\n]{3,70})", full_txt, re.IGNORECASE)
+    trabajador = m_trab.group(1).strip() if m_trab else re.sub(r"(?i)parte[_\s]*horario|\d+\.|20\d{2}|[_-]+", " ", os.path.splitext(nombre_archivo)[0]).strip()
+    m_proy = re.search(r"(?:proyecto|expediente)\s*[:\-]\s*([^\n]{3,60})", full_txt, re.IGNORECASE)
+    proyecto = m_proy.group(1).strip() if m_proy else ""
+    m_firma = re.search(r"(?:firmado\s+digitalmente|fecha\s+de\s+firma|a\s+\d{1,2}\s+de\s+[a-z]+\s+de\s+20\d{2})[^\n]{0,40}", full_txt, re.IGNORECASE)
+    fecha_firma = m_firma.group(0).strip()[:40] if m_firma else ("PDF firmado" if "firmado" in nombre_archivo.lower() else "")
+
+    meses = {m: 0.0 for m in range(1, 13)}
+    for ln in full_txt.splitlines():
+        ll = _norm_txt(ln)
+        for m_kw, m_num in MESES_MAP.items():
+            if re.search(rf"\b{m_kw}\b", ll):
+                nums = [_parse_es_num(x) for x in re.findall(r"\b(\d{1,3}(?:[.,]\d{1,2})?)\b", ln)]
+                cands = [n for n in nums if 0 < n <= 260]
+                if cands and meses[m_num] == 0.0:
+                    meses[m_num] = round(cands[-1], 2)
+                break
+
+    suma_meses = round(sum(meses.values()), 2)
+    total_decl = suma_meses
+    m_tot = re.search(r"total\s+(?:horas|anual|proyecto)[^\d]{0,30}(\d{1,4}(?:[.,]\d{1,2})?)", full_txt, re.IGNORECASE)
+    if m_tot:
+        total_decl = round(_parse_es_num(m_tot.group(1)), 2)
+        if suma_meses == 0.0 and total_decl > 0:
+            suma_meses = total_decl
+
+    return [{
+        "archivo": nombre_archivo,
+        "hoja": "PDF",
+        "trabajador": trabajador,
+        "proyecto": proyecto,
+        "anio": anio,
+        "meses": meses,
+        "suma_meses": suma_meses,
+        "total_declarado_hoja": total_decl,
+        "fecha_firma": fecha_firma,
+    }]
+
+
 def _llamar_openai_cdti_json(mensajes, modelo="gpt-4o-mini"):
     """Invoca OpenAI en JSON estricto SOLO si existe OPENAI_API_KEY (para D02/D12 de formato no estándar)."""
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
@@ -919,24 +974,36 @@ def ejecutar_cdti_personal(archivos_dict, cliente="Cliente"):
     trabajadores = {}
     nss_to_dni = {}
     for b, n in archivos_dict.get("idcs", []):
-        t_map, n_map = _parsear_idc_pdf(b, n)
-        trabajadores.update(t_map)
-        nss_to_dni.update(n_map)
+        try:
+            t_map, n_map = _parsear_idc_pdf(b, n)
+            trabajadores.update(t_map)
+            nss_to_dni.update(n_map)
+        except Exception:
+            continue
 
     # --- 2. Certificados de retenciones (P02 años cerrados, ej. 2025) ---
     certs = {}
     for b, n in archivos_dict.get("certificados", []):
-        certs.update(_parsear_certificados_retenciones_pdf(b, n))
+        try:
+            certs.update(_parsear_certificados_retenciones_pdf(b, n))
+        except Exception:
+            continue
 
     # --- 3. Nóminas individuales PDF (P02 periodo abierto + P09 líquidos) ---
     nominas = []
     for b, n in archivos_dict.get("nominas", []):
-        nominas.extend(_parsear_nominas_pdf(b, n))
+        try:
+            nominas.extend(_parsear_nominas_pdf(b, n))
+        except Exception:
+            continue
 
     # --- 4. RNTs (P03 bases mensuales SS empresa) con deduplicación automática (Regla R06) ---
     rnt_filas_raw = []
     for b, n in archivos_dict.get("rnts", []):
-        rnt_filas_raw.extend(_parsear_rnt_pdf(b, n, nss_to_dni))
+        try:
+            rnt_filas_raw.extend(_parsear_rnt_pdf(b, n, nss_to_dni))
+        except Exception:
+            continue
 
     # POR QUÉ DEDUPLICAMOS: En expedientes reales es frecuente que un mismo RNT mensual
     # venga pegado dos veces dentro de un PDF multipágina (como ocurre en RNT 2026 de Acesur).
@@ -951,10 +1018,16 @@ def ejecutar_cdti_personal(archivos_dict, cliente="Cliente"):
         rnt_vistos.add(clave_dup)
         rnt_filas.append(rf)
 
-    # --- 5. Partes horarios Excel (P05 horas por trabajador, mes y año) ---
+    # --- 5. Partes horarios Excel o PDF (P05 horas por trabajador, mes y año) ---
     partes_raw = []
     for b, n in archivos_dict.get("partes_horarios", []):
-        partes_raw.extend(_parsear_parte_horario_excel(b, n))
+        try:
+            if n.lower().endswith(".pdf"):
+                partes_raw.extend(_parsear_parte_horario_pdf(b, n))
+            else:
+                partes_raw.extend(_parsear_parte_horario_excel(b, n))
+        except Exception:
+            continue
 
     # Emparejamos partes horarios a DNI y detectamos posibles duplicados
     partes_por_clave = defaultdict(list)
@@ -969,11 +1042,17 @@ def ejecutar_cdti_personal(archivos_dict, cliente="Cliente"):
     # --- 6. Memoria Económica (D02 en PDF o Excel) y Pagos Bancarios (D12) ---
     memoria_d02 = {}
     for b, n in archivos_dict.get("memoria_economica", []):
-        memoria_d02.update(_parsear_memoria_economica_d02(b, n, trabajadores))
+        try:
+            memoria_d02.update(_parsear_memoria_economica_d02(b, n, trabajadores))
+        except Exception:
+            continue
 
     pagos_d12 = {}
     for b, n in archivos_dict.get("pagos_bancarios", []):
-        pagos_d12.update(_parsear_pagos_bancarios_d12(b, n, trabajadores))
+        try:
+            pagos_d12.update(_parsear_pagos_bancarios_d12(b, n, trabajadores))
+        except Exception:
+            continue
 
     tiene_memoria = bool(archivos_dict.get("memoria_economica")) and bool(memoria_d02)
     tiene_pagos = bool(archivos_dict.get("pagos_bancarios")) and bool(pagos_d12)
@@ -1647,11 +1726,26 @@ def ejecutar_cdti_desde_archivos(lista_archivos, cliente="Cliente"):
     Clasifica una lista en memoria [(bytes, nombre, subcarpeta_opcional), ...]
     procedente de SharePoint/n8n (incluso en modo plano sin subcarpeta) y ejecuta
     las 4 pruebas acotadas CDTI (P02, P03, P05, P09).
+
+    POR QUÉ FILTRADO ESTRICTO EN EXPEDIENTES REALES:
+    Las carpetas reales de subvenciones CDTI (ej. Aganova SL con 86 archivos) mezclan
+    certificados de estar al corriente AEAT/SS, facturas de auditoría, amortizaciones,
+    cartas y hasta 7 borradores de la Memoria Económica. Filtramos los ajenos a personal
+    y seleccionamos automáticamente la versión más reciente / 'Firmado' de la Memoria.
     """
     archivos_dict = {
         "idcs": [], "certificados": [], "nominas": [], "rnts": [],
         "partes_horarios": [], "memoria_economica": [], "pagos_bancarios": [],
     }
+    candidatos_memoria = []
+
+    EXCLUIR_AJENOS = (
+        "convenio", "al corriente", "corriente", "finalizac", "informe_auditor",
+        "informe de auditor", "informe tecnico", "informe técnico", "solicitud de informac",
+        "carta_fin", "declaraciones_", "amortiz", "captura de pantalla", "cc.aa",
+        "factura", "verumauditores", "calculo verum", "cálculo verum",
+    )
+
     for item in lista_archivos:
         if len(item) == 3:
             data, fn, rel = item
@@ -1663,27 +1757,38 @@ def ejecutar_cdti_desde_archivos(lista_archivos, cliente="Cliente"):
         fl = fn.lower()
         dl = str(rel or "").lower()
 
-        if "convenio" in fl:
+        if any(k in fl for k in EXCLUIR_AJENOS):
             continue
         elif "idc" in fl and fl.endswith(".pdf"):
             archivos_dict["idcs"].append((data, fn))
-        elif ("certificado" in fl or "retencion" in fl or "190" in fl or "10t" in fl) and fl.endswith(".pdf") and "banc" not in fl:
-            archivos_dict["certificados"].append((data, fn))
         elif "rnt" in fl and fl.endswith(".pdf"):
             archivos_dict["rnts"].append((data, fn))
-        elif ("memoria" in fl or "justific" in fl) and fl.endswith((".pdf", ".xlsx", ".xls")):
-            archivos_dict["memoria_economica"].append((data, fn))
+        elif ("memoria_economica" in fl or "memoria economica" in fl or "memoria económica" in fl or "memoria" in fl) and fl.endswith((".pdf", ".xlsx", ".xls")):
+            candidatos_memoria.append((data, fn))
+        elif (fl.startswith("ph_") or "parte_horario" in fl or "parte horario" in fl or "partes" in dl) and fl.endswith((".xlsx", ".xls", ".pdf")):
+            archivos_dict["partes_horarios"].append((data, fn))
+        elif ("retencion" in fl or "retención" in fl or "190" in fl or "10t" in fl or ("certificado" in fl and "subvencion" not in fl and "pago" not in fl)) and fl.endswith(".pdf") and "banc" not in fl:
+            archivos_dict["certificados"].append((data, fn))
+        elif ("nomina" in fl or "nómina" in fl) and fl.endswith(".pdf") and "pago" not in fl and "remesa" not in fl:
+            archivos_dict["nominas"].append((data, fn))
         elif any(k in fl for k in ("remesa", "pago", "banco", "bancari", "transfer", "extracto")) and fl.endswith((".pdf", ".xlsx", ".xls")):
             archivos_dict["pagos_bancarios"].append((data, fn))
-        elif ("nomina" in fl or "nómina" in fl) and fl.endswith(".pdf"):
-            archivos_dict["nominas"].append((data, fn))
-        elif (fl.startswith("ph_") or "parte" in fl or "parte" in dl or "horario" in fl) and fl.endswith((".xlsx", ".xls")):
-            archivos_dict["partes_horarios"].append((data, fn))
+
+    # Deduplicamos múltiples versiones de Memoria Económica (prioridad: 'Firmado' > mayor versión numérica)
+    if candidatos_memoria:
+        def _prioridad_memoria(par):
+            fn_l = par[1].lower()
+            es_firmado = 1 if "firmado" in fn_l else 0
+            nums = [int(x) for x in re.findall(r"(?:v|\()(\d+)", fn_l)]
+            ver = max(nums) if nums else 0
+            return (es_firmado, ver, par[1])
+        candidatos_memoria.sort(key=_prioridad_memoria, reverse=True)
+        archivos_dict["memoria_economica"] = [candidatos_memoria[0]]
 
     if not any(archivos_dict.values()):
         raise ValueError(
             "No se encontraron documentos válidos de Subvenciones CDTI (IDC, RNT, Certificados 190, "
-            "Nóminas PDF, Partes horarios Excel, Memoria económica PDF o Pagos bancarios) en la carpeta seleccionada."
+            "Nóminas PDF, Partes horarios Excel/PDF, Memoria económica PDF o Pagos bancarios) en la carpeta seleccionada."
         )
     return ejecutar_cdti_personal(archivos_dict, cliente=cliente)
 

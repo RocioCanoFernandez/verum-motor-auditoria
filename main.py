@@ -17,6 +17,7 @@ POR QUÉ ESTA ARQUITECTURA EN UN SOLO CONTENEDOR DOCKER:
 """
 
 import os
+import re
 import hmac
 import time
 import json
@@ -31,7 +32,10 @@ from fastapi.responses import Response, FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from motores.revision_analitica import ejecutar_revision_analitica
-from motores.movimiento_inmovilizado import ejecutar_movimiento_inmovilizado
+from motores.movimiento_inmovilizado import (
+    ejecutar_movimiento_inmovilizado,
+    ejecutar_movimiento_inmovilizado_desde_archivos,
+)
 from motores.area_personal import (
     ejecutar_area_personal_desde_archivos,
     _es_archivo_resultado_previo,
@@ -61,7 +65,7 @@ _registro_accesos: deque = deque(maxlen=500)
 
 app = FastAPI(
     title="SeviAI - Motor de Auditoría Verum Auditores",
-    version="2.5.1",
+    version="2.6.0",
     description="Motor determinista + IA para automatización de pruebas de auditoría conectado a SharePoint vía n8n.",
 )
 
@@ -274,6 +278,82 @@ async def _recolectar_archivos_sharepoint(client, carpetas_ids, max_profundidad=
     return archivos_encontrados
 
 
+async def _buscar_ccaa_ejercicio_anterior_sharepoint(client, cliente_id, nombre_diario_n):
+    """
+    Punto 3.D (Adrián Zarza): Cuando se ejecuta Tarea 5 (Movimiento de Inmovilizado),
+    busca automáticamente en la carpeta raíz del cliente en SharePoint la carpeta de
+    auditoría del ejercicio anterior (ej. 'Audit 2025') -> subcarpeta 'CCAA' -> archivo
+    Word (.docx) de Cuentas Anuales del ejercicio anterior para contrastar la apertura.
+    Nunca lanza error si no existe carpeta del ejercicio anterior.
+    """
+    if not cliente_id:
+        return None
+    try:
+        url_exp = f"{N8N_BASE_URL}/webhook/verum-sp-explorar"
+        # Detectamos el año del Diario N para buscar N-1 (ej. '2025_26' -> 2026 -> buscar 2025)
+        anios_fn = [int(x) for x in re.findall(r"(20\d{2})", str(nombre_diario_n or ""))]
+        m_part = re.search(r"20(\d{2})[_/-](\d{2})", str(nombre_diario_n or ""))
+        if m_part:
+            anio_n = 2000 + int(m_part.group(2))
+        elif anios_fn:
+            anio_n = max(anios_fn)
+        else:
+            anio_n = datetime.date.today().year
+        anio_prev = str(anio_n - 1)
+
+        r_root = await client.post(url_exp, json={"accion": "explorar_carpeta", "folder_id": cliente_id})
+        if r_root.status_code >= 400:
+            return None
+        carpetas_root = (r_root.json().get("carpetas") or [])
+
+        # Buscamos carpeta del ejercicio anterior (ej. 'Audit 2025', '2025', 'Auditoría 2025')
+        carp_prev = [
+            c for c in carpetas_root
+            if anio_prev in c.get("name", "") and str(anio_n) not in c.get("name", "")
+        ]
+        if not carp_prev:
+            return None
+
+        async def _buscar_docx_ccaa(fid, depth=0):
+            if depth > 2:
+                return None
+            r = await client.post(url_exp, json={"accion": "explorar_carpeta", "folder_id": fid})
+            if r.status_code >= 400:
+                return None
+            d = r.json()
+            # Primero revisamos archivos .docx en esta carpeta si estamos dentro de CCAA o nivel raíz N-1
+            for a in d.get("archivos") or []:
+                an = (a.get("name") or "")
+                al = an.lower()
+                if al.endswith(".docx") and not al.startswith("~$") and not any(
+                    k in al for k in ("cuestionario", "solicitud", "carta", "contrato", "propuesta")
+                ):
+                    if any(k in al for k in ("ccaa", "cc.aa", "cuentas", "memoria")):
+                        return {"id": a.get("id"), "name": an}
+            # Exploramos subcarpetas priorizando las que se llamen CCAA / Cuentas Anuales / Memoria
+            subs = d.get("carpetas") or []
+            subs_prio = sorted(
+                subs,
+                key=lambda s: 0 if any(k in (s.get("name") or "").lower() for k in ("ccaa", "cc.aa", "cuentas", "memoria")) else 1,
+            )
+            for sub in subs_prio:
+                sn = (sub.get("name") or "").lower()
+                if depth == 0 or any(k in sn for k in ("ccaa", "cc.aa", "cuentas", "memoria")):
+                    hit = await _buscar_docx_ccaa(sub.get("id"), depth + 1)
+                    if hit:
+                        return hit
+            return None
+
+        for cp in carp_prev[:2]:
+            encontrado = await _buscar_docx_ccaa(cp.get("id"), 0)
+            if encontrado:
+                logger.info(f"CCAA ejercicio anterior localizada automáticamente: {encontrado['name']}")
+                return encontrado
+    except Exception as ex:
+        logger.warning(f"Búsqueda automática de CCAA anterior omitida: {ex}")
+    return None
+
+
 @app.post("/api/lanzador/ejecutar")
 async def lanzar_prueba_via_n8n(request: Request, x_lanzador_pin: str | None = Header(default=None)):
     """
@@ -316,6 +396,13 @@ async def lanzar_prueba_via_n8n(request: Request, x_lanzador_pin: str | None = H
                         detail=f"No se encontraron archivos válidos (.xlsx, .xls, .xlt, .pdf, .docx o imagen) en las carpetas seleccionadas para {etiqueta}.",
                     )
                 payload["archivos"] = archivos_rec
+
+            # Si es Tarea 5 (Movimiento Inmovilizado), buscamos automáticamente el Word de CCAA del ejercicio anterior (Punto 3.D)
+            if tarea_sol == "movimiento_inmovilizado" and payload.get("cliente_id") and payload.get("archivos"):
+                nombre_d_n = payload["archivos"][0].get("name", "")
+                ccaa_prev = await _buscar_ccaa_ejercicio_anterior_sharepoint(client, payload.get("cliente_id"), nombre_d_n)
+                if ccaa_prev:
+                    payload["archivos"].append(ccaa_prev)
 
             resp = await client.post(url, json=payload)
             if resp.status_code >= 400:
@@ -452,8 +539,8 @@ async def endpoint_ejecutar_desde_urls(
                 cliente=cliente,
             )
         elif tarea == "movimiento_inmovilizado":
-            excel_bytes, resumen = ejecutar_movimiento_inmovilizado(
-                descargados[0][0], descargados[0][1],
+            excel_bytes, resumen = ejecutar_movimiento_inmovilizado_desde_archivos(
+                descargados,
                 cliente=cliente,
             )
         elif tarea == "area_personal":

@@ -558,7 +558,7 @@
           <div class="task-card" id="card-inm" onclick="seleccionarTarea('movimiento_inmovilizado')">
             <h3>Tarea 5 · Movimiento Inmovilizado</h3>
             <p>
-              Requiere <strong>1 archivo Excel</strong> (diario del ejercicio N). Cumplimenta vuestras dos plantillas oficiales (Intangible y Material) conservando fórmulas, concilia grupo 68 y responde el cuestionario.
+              Requiere <strong>1 archivo Excel</strong> (diario del ejercicio N). Incluye el 100 % de las cuentas (200–281), analiza contrapartidas por asiento completo, redondea en presentación, concilia grupo 68 y contrasta apertura con CCAA del ejercicio anterior si existe en SharePoint.
             </p>
           </div>
           <div class="task-card" id="card-per" onclick="seleccionarTarea('area_personal')">
@@ -1013,6 +1013,7 @@
       } else {
         payload = {
           cliente: CLIENTE_ACTUAL.name,
+          cliente_id: CLIENTE_ACTUAL.id,
           tarea: TAREA_ACTUAL,
           carpeta_destino_id: carpetaDestinoId,
           carpeta_destino_nombre: carpetaDestinoNombre,

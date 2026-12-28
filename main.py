@@ -65,7 +65,7 @@ _registro_accesos: deque = deque(maxlen=500)
 
 app = FastAPI(
     title="SeviAI - Motor de Auditoría Verum Auditores",
-    version="2.6.0",
+    version="2.7.0",
     description="Motor determinista + IA para automatización de pruebas de auditoría conectado a SharePoint vía n8n.",
 )
 
